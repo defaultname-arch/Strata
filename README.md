@@ -1,8 +1,8 @@
 > **RDNA 4 (`gfx1201`) Optimization Fork (`strata-glimmer`)**
 >
 > This is an unofficial personal fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) optimizing the **Meta Muse-Glimmer 1.5 30B (`strata-glimmer`)** HIP engine for **AMD Radeon RX 9070 XT 16GB (`gfx1201`)** on Windows:
-> - **Prefill**: `568 → 1,182 tok/s` (**~2.08x**, native RDNA 4 FP8 E4M3 WMMA `64x128` + `v_cvt_pk_fp8_f32`)
-> - **Decode**: `36.6 → 54.0 tok/s` in Strata UI / `47.2 → 72.0 tok/s` at 16k ctx (**~1.48–1.53x**, Split-KV FP16 WMMA FlashAttention-2 for `T=1..16` DFlash-2 + `IQ3_XXS`/`IQ3_S`/`Q3_K` ISA/LDS/pipeline fixes)
+> - **Prefill (128k ctx)**: `588 → 1,650–1,669 tok/s` (**~2.8–2.9×** at 2k) / `575 → 1,556–1,569 tok/s` (**~2.7×** at 16k) — native RDNA 4 FP8 E4M3 WMMA `64x128` + `v_cvt_pk_fp8_f32` + auto `chunk=512`
+> - **Decode (128k ctx)**: Target round `46.7 → 30.4–30.7 ms` (**1.52×** at 2k) / `58.3 → 32.2 ms` (**1.81×** at 16k); Draft round `~7.0+ → 5.3–5.5 ms` — Split-KV FP16 WMMA FlashAttention-2 (`GQA 16:1` target + `GQA 4:1` draft) + `IQ3_XXS`/`IQ3_S`/`Q3_K`/`Q4_K`/`IQ2_S` ISA & LDS fixes + `Q8_0` pipeline + Split-K `vec4` reduce + FFN `SiLU→Q8_1` fusion (Strata UI baseline jumped `36.6 → 54.0 tok/s` in Phase 3; Phase 4 cut round time by an additional **~8–9%**)
 >
 > See **[`README_RDNA4.md`](README_RDNA4.md)** for full motivation, benchmarks, Windows build instructions (`build_gfx1201.ps1`), and limitations.
 
