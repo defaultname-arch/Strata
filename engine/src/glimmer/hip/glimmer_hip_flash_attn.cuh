@@ -114,6 +114,106 @@ __device__ __forceinline__ float load_kv_elem(
     }
 }
 
+// Vectorized cooperative KV tile loader into s_k[16][136] and s_vt[128][24] (128 threads = 4 waves).
+// - KV_FMT == 0 (FP16): 128-bit uint4 coalesced loads (2 loads/thread instead of 32 scalar loads!).
+// - KV_FMT == 4 (Q4_1): 1 thread per half-block (16 elems), loading header+qs ONCE (16x fewer reads!).
+// - Other formats: clean fallback via load_kv_elem<KV_FMT>.
+template <int KV_FMT>
+__device__ __forceinline__ void load_kv_tile_lds(
+    _Float16 (&s_k)[16][136],
+    _Float16 (&s_vt)[128][24],
+    const void* __restrict__ cache_k,
+    const void* __restrict__ cache_v,
+    int tid, int k0, int k_end_excl, int kv_h, int n_kv, int kv_cap, int sw_mask) {
+    constexpr int D = 128;
+    if constexpr (KV_FMT == 0) {
+        const auto* kp_base = static_cast<const __half*>(cache_k);
+        const auto* vp_base = static_cast<const __half*>(cache_v);
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = p * 128 + tid;  // 0..255 (16 rows x 16 uint4s)
+            const int kt = idx >> 4;        // 0..15
+            const int d0 = (idx & 15) << 3; // 0, 8, ..., 120
+            const int kp = k0 + kt;
+            if (kp < k_end_excl) {
+                const int slot = fa_sw_slot(kp, kv_cap, sw_mask);
+                const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) + kv_h) * D + d0;
+                const uint4 vk = __ldg(reinterpret_cast<const uint4*>(kp_base + off));
+                const uint4 vv = __ldg(reinterpret_cast<const uint4*>(vp_base + off));
+                *reinterpret_cast<uint4*>(&s_k[kt][d0]) = vk;
+                const _Float16* vf = reinterpret_cast<const _Float16*>(&vv);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    s_vt[d0 + j][kt] = vf[j];
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_k[kt][d0]) = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    s_vt[d0 + j][kt] = static_cast<_Float16>(0.0f);
+                }
+            }
+        }
+    } else if constexpr (KV_FMT == 4) {
+        // Q4_1: 16 rows x 4 blocks/row = 64 blocks -> 128 threads = 1 half-block (16 elems) per thread!
+        const int stride = (n_kv * D / 32) * 20;
+        const int blk_id  = tid >> 1;   // 0..63
+        const int half_id = tid & 1;    // 0 (lo nibs 0..15) or 1 (hi nibs 16..31)
+        const int kt  = blk_id >> 2;    // 0..15
+        const int grp = blk_id & 3;     // 0..3
+        const int d0  = grp * 32 + half_id * 16;
+        const int kp  = k0 + kt;
+        if (kp < k_end_excl) {
+            const int slot = fa_sw_slot(kp, kv_cap, sw_mask);
+            const size_t blk_off = static_cast<size_t>(slot) * static_cast<size_t>(stride) +
+                                   static_cast<size_t>(kv_h * 4 + grp) * 20u;
+            const uint8_t* bk = static_cast<const uint8_t*>(cache_k) + blk_off;
+            const uint8_t* bv = static_cast<const uint8_t*>(cache_v) + blk_off;
+            const uint32_t hdk = __ldg(reinterpret_cast<const uint32_t*>(bk));
+            const uint32_t hdv = __ldg(reinterpret_cast<const uint32_t*>(bv));
+            const float sck = __half2float(__ushort_as_half(static_cast<uint16_t>(hdk & 0xFFFFu)));
+            const float mnk = __half2float(__ushort_as_half(static_cast<uint16_t>(hdk >> 16)));
+            const float scv = __half2float(__ushort_as_half(static_cast<uint16_t>(hdv & 0xFFFFu)));
+            const float mnv = __half2float(__ushort_as_half(static_cast<uint16_t>(hdv >> 16)));
+            const int sh = half_id * 4;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t qwk = __ldg(reinterpret_cast<const uint32_t*>(bk + 4 + w * 4));
+                const uint32_t qwv = __ldg(reinterpret_cast<const uint32_t*>(bv + 4 + w * 4));
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int nk = static_cast<int>((qwk >> (b * 8 + sh)) & 0x0Fu);
+                    const int nv = static_cast<int>((qwv >> (b * 8 + sh)) & 0x0Fu);
+                    const int d  = d0 + w * 4 + b;
+                    s_k[kt][d]  = static_cast<_Float16>(fmaf(static_cast<float>(nk), sck, mnk));
+                    s_vt[d][kt] = static_cast<_Float16>(fmaf(static_cast<float>(nv), scv, mnv));
+                }
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&s_k[kt][d0 + 0]) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_k[kt][d0 + 8]) = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) s_vt[d0 + j][kt] = static_cast<_Float16>(0.0f);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int idx = tid + i * 128;  // 0..2047
+            const int kt = idx >> 7;        // 0..15
+            const int d  = idx & 127;       // 0..127
+            const int kp = k0 + kt;
+            if (kp < k_end_excl) {
+                const int slot = fa_sw_slot(kp, kv_cap, sw_mask);
+                s_k[kt][d]  = static_cast<_Float16>(load_kv_elem<KV_FMT>(cache_k, slot, kv_h, d, n_kv));
+                s_vt[d][kt] = static_cast<_Float16>(load_kv_elem<KV_FMT>(cache_v, slot, kv_h, d, n_kv));
+            } else {
+                s_k[kt][d]  = static_cast<_Float16>(0.0f);
+                s_vt[d][kt] = static_cast<_Float16>(0.0f);
+            }
+        }
+    }
+}
+
 // Wave32 FP16 WMMA FlashAttention-2 Prefill:
 //   Grid: ((T + 3) / 4, n_kv), Block: 128 threads (4 waves = 4 query tokens x 16 Q heads each).
 //   Static LDS: s_k[16][136] (4.35 KiB) + s_vt[128][24] (6.14 KiB) + s_p[4][16][24] (3.07 KiB) = 13.6 KiB!
@@ -130,6 +230,7 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
     constexpr int GQA = 16;
     constexpr int Q_WAVES = 4;
     constexpr int K_TILE = 16;
+    constexpr float kLog2e = 1.4426950408889634074f;
 
     const int pos0 = *d_pos;
     const int tid  = static_cast<int>(threadIdx.x);
@@ -150,7 +251,8 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
     __shared__ alignas(16) _Float16 s_vt[D][K_TILE + 8];
     __shared__ alignas(16) _Float16 s_p[Q_WAVES][GQA][K_TILE + 8];
 
-    // Load Q[row, h_base + l16, 0..127] into FP16 WMMA fragments (8 fragments per lane, zero LDS!)
+    // Load Q[row, h_base + l16, 0..127] into FP16 WMMA fragments (pre-scaled by scale * log2(e) for fast exp2f!)
+    const float q_scale = scale * kLog2e;
     f16_frag_t q_frag[8];
     if (row_ok) {
         const float* qr = q + (static_cast<size_t>(row) * static_cast<size_t>(n_head) +
@@ -161,12 +263,12 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
 #if GLIMMER_HIP_IS_GFX12
             f16_frag_t qf;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * scale);
+            for (int j = 0; j < 8; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * q_scale);
             q_frag[dk] = qf;
 #else
             f16_frag_t qf;
 #pragma unroll
-            for (int j = 0; j < 16; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * scale);
+            for (int j = 0; j < 16; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * q_scale);
             q_frag[dk] = qf;
 #endif
         }
@@ -192,22 +294,8 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
     const int my_k_start  = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
 
     for (int k0 = min_k_block; k0 <= max_k_block; k0 += K_TILE) {
-        // Cooperatively load K_TILE x 128 K and transposed V into LDS (128 threads -> 16 elems/thread).
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const int idx = tid + i * 128;  // 0..2047
-            const int kt = idx >> 7;        // 0..15
-            const int d  = idx & 127;       // 0..127
-            const int kp = k0 + kt;
-            if (kp <= max_k_block) {
-                const int slot = fa_sw_slot(kp, kv_cap, sw_mask);
-                s_k[kt][d]  = static_cast<_Float16>(load_kv_elem<KV_FMT>(cache_k, slot, kv_h, d, n_kv));
-                s_vt[d][kt] = static_cast<_Float16>(load_kv_elem<KV_FMT>(cache_v, slot, kv_h, d, n_kv));
-            } else {
-                s_k[kt][d]  = static_cast<_Float16>(0.0f);
-                s_vt[d][kt] = static_cast<_Float16>(0.0f);
-            }
-        }
+        load_kv_tile_lds<KV_FMT>(s_k, s_vt, cache_k, cache_v, tid, k0, max_k_block + 1,
+                                 kv_h, n_kv, kv_cap, sw_mask);
         hip_dev::lds_barrier();
 
         if (row_ok && k0 <= my_abs) {
@@ -228,8 +316,8 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
                 const float sc = k_valid ? s_vec[i] : -1e30f;
                 const float tile_m = dpp16_max(sc);
                 const float new_m  = fmaxf(m_max[i], tile_m);
-                const float alpha  = (m_max[i] > -1e29f) ? expf(m_max[i] - new_m) : 0.0f;
-                const float p_val  = k_valid ? expf(sc - new_m) : 0.0f;
+                const float alpha  = (m_max[i] > -1e29f) ? exp2f(m_max[i] - new_m) : 0.0f;
+                const float p_val  = k_valid ? exp2f(sc - new_m) : 0.0f;
                 const float tile_l = dpp16_sum(p_val);
                 // Rescale previous output accumulators across all 8 d-tiles for row i!
 #pragma unroll
@@ -277,7 +365,226 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
 #endif
 }
 
+// Wave32 FP16 WMMA Split-KV FlashAttention-2 for DFlash-2 Verify & Decode (T = 1..16, GQA 16:1, head_dim=128).
+// Replaces slow scalar k_gqa_attention_*_split_s1 (~10x faster on RX 9070 XT!).
+// Grid: (n_kv, (T + 3) / 4, num_splits), Block: 128 threads (4 waves = 4 query rows x 16 Q heads).
+// Outputs partial (part_o, part_m, part_l) in exact launch_gqa_split_reduce layout!
+template <int KV_FMT>
+__global__ void __launch_bounds__(128) k_hip_flash_split_gqa16_wmma(
+    const float* __restrict__ q,
+    const void* __restrict__ cache_k,
+    const void* __restrict__ cache_v,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int* __restrict__ d_pos,
+    int T, int n_head, int n_kv, int sw_win, int kv_cap, int sw_mask,
+    float scale, int num_splits, int split_stride) {
+#if GLIMMER_HIP_HAS_WMMA
+    constexpr int D = 128;
+    constexpr int GQA = 16;
+    constexpr int Q_WAVES = 4;
+    constexpr int K_TILE = 16;
+    constexpr float kLog2e = 1.4426950408889634074f;
+    constexpr float kLn2   = 0.6931471805599453094f;
+
+    const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
+    const int pos0 = *d_pos;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int k_sub = strata::glimmer::hip_wmma::detail::wmma_k_offset(hi);
+
+    const int kv_h     = static_cast<int>(blockIdx.x);
+    const int row_base = static_cast<int>(blockIdx.y) * Q_WAVES;
+    const int sp       = static_cast<int>(blockIdx.z);
+    const int row      = row_base + wave;
+    const bool row_ok  = (row < T);
+    const int h_base   = kv_h * GQA;
+
+    const int min_k_block = (sw_win > 0) ? max(0, (pos0 + row_base) - sw_win + 1) : 0;
+    const int max_k_block = pos0 + min(T - 1, row_base + Q_WAVES - 1);
+    const int total_k     = max(0, max_k_block - min_k_block + 1);
+    const int chunk_sz    = (total_k + num_splits - 1) / num_splits;
+    const int sp_k_start  = min_k_block + sp * chunk_sz;
+    const int sp_k_end    = min(sp_k_start + chunk_sz, max_k_block + 1); // exclusive
+
+    if (sp_k_start >= sp_k_end) {
+        if (row_ok && l16 == 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+                const size_t ml_off = (static_cast<size_t>(row) * static_cast<size_t>(n_head) +
+                                       static_cast<size_t>(h_base + h)) * static_cast<size_t>(sp_stride) + sp;
+                part_m[ml_off] = -INFINITY;
+                part_l[ml_off] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    __shared__ alignas(16) _Float16 s_k[K_TILE][D + 8];
+    __shared__ alignas(16) _Float16 s_vt[D][K_TILE + 8];
+    __shared__ alignas(16) _Float16 s_p[Q_WAVES][GQA][K_TILE + 8];
+
+    const float q_scale = scale * kLog2e;
+    f16_frag_t q_frag[8];
+    if (row_ok) {
+        const float* qr = q + (static_cast<size_t>(row) * static_cast<size_t>(n_head) +
+                               static_cast<size_t>(h_base + l16)) * D;
+#pragma unroll
+        for (int dk = 0; dk < 8; ++dk) {
+            const int d0 = dk * 16 + k_sub;
+#if GLIMMER_HIP_IS_GFX12
+            f16_frag_t qf;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * q_scale);
+            q_frag[dk] = qf;
+#else
+            f16_frag_t qf;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * q_scale);
+            q_frag[dk] = qf;
+#endif
+        }
+    } else {
+#pragma unroll
+        for (int dk = 0; dk < 8; ++dk) q_frag[dk] = WmmaF16::zero_frag();
+    }
+
+    float m_max[8];
+    float l_sum[8];
+    f32x8_t o_acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        m_max[i] = -1e30f;
+        l_sum[i] = 0.0f;
+        o_acc[i] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    const int my_abs     = pos0 + row;
+    const int my_k_start = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
+
+    for (int k0 = sp_k_start; k0 < sp_k_end; k0 += K_TILE) {
+        load_kv_tile_lds<KV_FMT>(s_k, s_vt, cache_k, cache_v, tid, k0, sp_k_end,
+                                 kv_h, n_kv, kv_cap, sw_mask);
+        hip_dev::lds_barrier();
+
+        if (row_ok && k0 <= my_abs) {
+            f32x8_t s_vec = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int dk = 0; dk < 8; ++dk) {
+                const f16_frag_t kf = WmmaF16::load_frag(&s_k[l16][dk * 16 + k_sub]);
+                s_vec = WmmaF16::mma(q_frag[dk], kf, s_vec);
+            }
+
+            const int kp_lane = k0 + l16;
+            const bool k_valid = (kp_lane >= my_k_start) && (kp_lane <= my_abs) && (kp_lane < sp_k_end);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+                const float sc = k_valid ? s_vec[i] : -1e30f;
+                const float tile_m = dpp16_max(sc);
+                const float new_m  = fmaxf(m_max[i], tile_m);
+                const float alpha  = (m_max[i] > -1e29f) ? exp2f(m_max[i] - new_m) : 0.0f;
+                const float p_val  = k_valid ? exp2f(sc - new_m) : 0.0f;
+                const float tile_l = dpp16_sum(p_val);
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    o_acc[dt][i] *= alpha;
+                }
+                l_sum[i] = l_sum[i] * alpha + tile_l;
+                m_max[i] = new_m;
+                s_p[wave][h][l16] = static_cast<_Float16>(p_val);
+            }
+
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+
+            const f16_frag_t pf = WmmaF16::load_frag(&s_p[wave][l16][k_sub]);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const f16_frag_t vf = WmmaF16::load_frag(&s_vt[dt * 16 + l16][k_sub]);
+                o_acc[dt] = WmmaF16::mma(pf, vf, o_acc[dt]);
+            }
+        }
+        hip_dev::lds_barrier();
+    }
+
+    if (row_ok) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+            const size_t ml_off = (static_cast<size_t>(row) * static_cast<size_t>(n_head) +
+                                   static_cast<size_t>(h_base + h)) * static_cast<size_t>(sp_stride) + sp;
+            const bool has_valid = (l_sum[i] > 0.0f);
+            if (l16 == 0) {
+                part_m[ml_off] = has_valid ? (m_max[i] * kLn2) : -INFINITY;
+                part_l[ml_off] = l_sum[i];
+            }
+            float* po = part_o + ml_off * D;
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                po[dt * 16 + l16] = has_valid ? o_acc[dt][i] : 0.0f;
+            }
+        }
+    }
+#else
+    (void)q; (void)cache_k; (void)cache_v; (void)part_o; (void)part_m; (void)part_l;
+    (void)d_pos; (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap;
+    (void)sw_mask; (void)scale; (void)num_splits; (void)split_stride;
+#endif
+}
+
 }  // namespace detail
+
+// Dispatch Wave32 FP16 WMMA Split-KV FlashAttention-2 for T=1..16 (GQA 16:1, head_dim=128).
+inline bool launch_flash_split_wmma(
+    int kv_fmt, const float* q, const void* cache_k, const void* cache_v,
+    float* part_o, float* part_m, float* part_l,
+    const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, int kv_cap, float scale, int num_splits, int split_stride, hipStream_t stream) {
+    if (!strata::glimmer::hip_wmma::device_has_wmma() ||
+        head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
+        T < 1 || T > 16 || num_splits < 1) {
+        return false;
+    }
+    const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);
+    const dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + 3) / 4),
+                    static_cast<unsigned>(num_splits));
+    switch (kv_fmt) {
+        case 0:
+            detail::k_hip_flash_split_gqa16_wmma<0><<<grid, 128, 0, stream>>>(
+                q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+            return hipGetLastError() == hipSuccess;
+        case 1:
+            detail::k_hip_flash_split_gqa16_wmma<1><<<grid, 128, 0, stream>>>(
+                q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+            return hipGetLastError() == hipSuccess;
+        case 2:
+            detail::k_hip_flash_split_gqa16_wmma<2><<<grid, 128, 0, stream>>>(
+                q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+            return hipGetLastError() == hipSuccess;
+        case 3:
+            detail::k_hip_flash_split_gqa16_wmma<3><<<grid, 128, 0, stream>>>(
+                q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+            return hipGetLastError() == hipSuccess;
+        case 4:
+            detail::k_hip_flash_split_gqa16_wmma<4><<<grid, 128, 0, stream>>>(
+                q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+            return hipGetLastError() == hipSuccess;
+        default:
+            return false;
+    }
+}
 
 // Dispatch Wave32 FP16 WMMA FlashAttention-2 Prefill for GQA 16:1 (head_dim=128).
 // Returns false on RDNA2 (no WMMA) or unsupported shapes so caller uses scalar Wave32 FlashPrefill.

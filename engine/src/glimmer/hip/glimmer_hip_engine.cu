@@ -351,6 +351,65 @@ __global__ void __launch_bounds__(256) k_fp8_amax_reduce(
     }
 }
 
+__global__ void __launch_bounds__(256) k_f32_to_fp8_scaled(
+    const float* __restrict__ in, uint8_t* __restrict__ out, int64_t n,
+    const uint32_t* __restrict__ d_amax_u32, float* __restrict__ d_act_scale) {
+    const float amax = __uint_as_float(*d_amax_u32);
+    const float scale = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+    const float inv_scale = (amax > 1e-12f) ? (448.0f / amax) : 1.0f;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *d_act_scale = scale;
+    const int64_t i4 = (static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x) * 4;
+    if (i4 >= n) return;
+#if GLIMMER_HIP_IS_GFX12
+    if (i4 + 3 < n) {
+        const float4 v = *reinterpret_cast<const float4*>(in + i4);
+        const float c0 = fminf(fmaxf(v.x * inv_scale, -448.0f), 448.0f);
+        const float c1 = fminf(fmaxf(v.y * inv_scale, -448.0f), 448.0f);
+        const float c2 = fminf(fmaxf(v.z * inv_scale, -448.0f), 448.0f);
+        const float c3 = fminf(fmaxf(v.w * inv_scale, -448.0f), 448.0f);
+        const uint32_t p01 = __builtin_amdgcn_cvt_pk_fp8_f32(c0, c1, 0u, false);
+        const uint32_t p23 = __builtin_amdgcn_cvt_pk_fp8_f32(c2, c3, 0u, false);
+        const uint32_t packed = (p01 & 0xFFFFu) | ((p23 & 0xFFFFu) << 16);
+        *reinterpret_cast<uint32_t*>(out + i4) = packed;
+    } else {
+        for (int64_t j = i4; j < n; ++j) {
+            const float c = fminf(fmaxf(in[j] * inv_scale, -448.0f), 448.0f);
+            out[j] = static_cast<uint8_t>(__builtin_amdgcn_cvt_pk_fp8_f32(c, 0.0f, 0u, false) & 0xFFu);
+        }
+    }
+#else
+    for (int64_t j = i4; j < i4 + 4 && j < n; ++j) {
+        const float x = in[j] * inv_scale;
+        const uint32_t bits = __float_as_uint(x);
+        const uint32_t sign = (bits >> 24) & 0x80u;
+        const uint32_t mag  = bits & 0x7FFFFFFFu;
+        if (mag > 0x7F800000u) { out[j] = static_cast<uint8_t>(sign | 0x7Fu); continue; }
+        if (mag >= 0x43E00000u) { out[j] = static_cast<uint8_t>(sign | 0x7Eu); continue; }
+        const int exp = static_cast<int>((mag >> 23) & 0xFFu) - 127;
+        const uint32_t frac = mag & 0x7FFFFFu;
+        if (exp < -9) { out[j] = static_cast<uint8_t>(sign); continue; }
+        if (exp < -6) {
+            const uint32_t full = 0x800000u | frac;
+            const int shift = -6 - exp + 20;
+            const uint32_t half = 1u << (shift - 1);
+            const uint32_t rem  = full & ((1u << shift) - 1u);
+            uint32_t q = full >> shift;
+            if (rem > half || (rem == half && (q & 1u))) ++q;
+            out[j] = static_cast<uint8_t>(sign | q);
+            continue;
+        }
+        const uint32_t e4 = static_cast<uint32_t>(exp + 7);
+        const uint32_t half = 1u << 19;
+        const uint32_t rem  = frac & 0xFFFFFu;
+        uint32_t m3 = frac >> 20;
+        if (rem > half || (rem == half && (m3 & 1u))) ++m3;
+        uint32_t code = (e4 << 3) + m3;
+        if (code >= 0x7Fu) code = 0x7Eu;
+        out[j] = static_cast<uint8_t>(sign | code);
+    }
+#endif
+}
+
 enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt };
 enum class LogitMode { None, LastRaw, AllRaw, LastGreedyArgmax, AllGreedyArgmax };
 
@@ -1145,7 +1204,16 @@ struct GlimmerEngine::Impl {
             use_suffix = (es == nullptr || std::atoi(es) != 0);
         }
 
-        use_fp8_prefill = false;
+        const bool env_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr &&
+                                  std::atoi(std::getenv("GLIMMER_BF16_PREFILL")) != 0);
+        const char* env_fp8_pf = std::getenv("GLIMMER_FP8_PREFILL");
+        if (opts.prefill_fp8 == 0 || env_bf16_pf || (env_fp8_pf && std::atoi(env_fp8_pf) == 0)) {
+            use_fp8_prefill = false;
+        } else if (opts.prefill_fp8 == 1 || (env_fp8_pf && std::atoi(env_fp8_pf) != 0)) {
+            use_fp8_prefill = (plan.arch == GlimmerArchClass::Rdna4);
+        } else {
+            use_fp8_prefill = (plan.arch == GlimmerArchClass::Rdna4) && plan.tuning.supports_fp8_tc;
+        }
         use_nvfp4_prefill = false;
 
         // Host-RAM DFlash-2 selector & CPU FFN load options.
@@ -1909,11 +1977,16 @@ struct GlimmerEngine::Impl {
                 : std::max<size_t>(768ull << 20, total_b / 16u);
 #ifdef _WIN32
             if (!ws[d].is_uma) {
-                // Keep generous dedicated WDDM headroom (especially under paged batching) so IQ repack never spills.
+                // In solo C1 mode (KV already statically allocated), 512 MiB WDDM headroom is safe and
+                // unlocks lossless zero-LUT IQ* repacking on 16 GiB cards (overridable via GLIMMER_REPACK_RESERVE_MIB).
+                size_t solo_res = 512ull << 20;
+                if (const char* er = std::getenv("GLIMMER_REPACK_RESERVE_MIB"); er && *er) {
+                    solo_res = static_cast<size_t>(std::max(128, std::atoi(er))) << 20;
+                }
                 const size_t wddm_res = paged_batch_active
                     ? std::max<size_t>(3072ull << 20, total_b / 8u)
-                    : std::max<size_t>(2048ull << 20, total_b / 10u);
-                reserve = std::max(reserve, wddm_res);
+                    : solo_res;
+                reserve = paged_batch_active ? std::max(reserve, wddm_res) : wddm_res;
             }
 #endif
             size_t budget = (free_b > reserve) ? (free_b - reserve) : 0u;
@@ -2204,6 +2277,44 @@ struct GlimmerEngine::Impl {
 
         // 4. Prefill T > 16: 32 MiB (2 x 16 MiB) Double-Buffered Tiled Unpack + GEMM!
         const float nvfp4_s = (qt == 40) ? mat.nvfp4_scale : 1.0f;
+
+        // 4a-fp8. RDNA4 (gfx1200/gfx1201) Native FP8 E4M3 Double-Buffered 64x128 WMMA Tiled Prefill!
+        //   2x peak WMMA TFLOPS (~195 TFLOPS on RX 9070 XT) + 2x smaller dequant tiles + fused d_act_scale.
+        if (use_fp8_prefill && w.has_wmma && w.arch_class == GlimmerArchClass::Rdna4 &&
+            (K & 15) == 0 && (N & 15) == 0) {
+            auto* a_fp8 = reinterpret_cast<uint8_t*>(w.x_f16);
+            if (w.x_f16_fmt != ActBufFormat::Fp8) {
+                const int64_t total_x = static_cast<int64_t>(T) * static_cast<int64_t>(K);
+                const unsigned red_blks = static_cast<unsigned>(std::min<int64_t>(256, (total_x + 255) / 256));
+                k_zero_u32<<<1, 1, 0, w.stream>>>(w.d_amax_u32);
+                k_fp8_amax_reduce<<<red_blks, 256, 0, w.stream>>>(x_f32, total_x, w.d_amax_u32);
+                const int64_t n4 = (total_x + 3) >> 2;
+                k_f32_to_fp8_scaled<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, w.stream>>>(
+                    x_f32, a_fp8, total_x, w.d_amax_u32, w.d_act_scale);
+                w.x_f16_fmt = ActBufFormat::Fp8;
+                w.q8_1_valid = false;
+            }
+            int max_tile_rows = static_cast<int>(w.tile_deq_panel_bytes / static_cast<size_t>(K));
+            if (max_tile_rows >= 128) max_tile_rows &= ~127;
+            else if (max_tile_rows >= 16) max_tile_rows &= ~15;
+            if (max_tile_rows >= 16) {
+                constexpr float kWeightFp8Scale = 32.0f;
+                const float alpha = nvfp4_s * (1.0f / kWeightFp8Scale);
+                for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+                    const int tile_n = std::min(max_tile_rows, N - row0);
+                    uint8_t* panel = w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes;
+                    if (!glimmer_dequant_tile_fp8_e4m3(qt, mat.d_ptr, panel, nullptr,
+                                                       row0, tile_n, K, kWeightFp8Scale, w.stream)) {
+                        throw std::runtime_error("glimmer_dequant_tile_fp8_e4m3 failed for qtype=" + std::to_string(qt));
+                    }
+                    if (!hip_wmma::gemm_fp8_e4m3(a_fp8, panel, y_f32 + row0, T, tile_n, K, N,
+                                                 alpha, w.d_act_scale, w.stream)) {
+                        throw CudaError("hip_wmma::gemm_fp8_e4m3 tiled prefill failed qtype=" + std::to_string(qt));
+                    }
+                }
+                return;
+            }
+        }
 
         // 4a. RDNA3 / RDNA3.5 / RDNA4 BF16 Wave32 WMMA tiled prefill (zero rocBLAS!).
         if (w.has_wmma) {
@@ -2623,6 +2734,20 @@ struct GlimmerEngine::Impl {
                 static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                 sw_win, kv_cap, attn_scale, w.stream)) {
+            return;
+        }
+
+        // 2b. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA Split-KV FlashAttention-2 for DFlash-2 Verify & Decode (T=1..16)!
+        //     Replaces slow scalar k_gqa_attention_*_split_s1 (~10x faster on RX 9070 XT!).
+        if (do_split && w.has_wmma &&
+            hip_fa::launch_flash_split_wmma(
+                static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr,
+                w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                sw_win, kv_cap, attn_scale, splits, splits, w.stream)) {
+            kernels::launch_gqa_split_reduce(
+                w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
             return;
         }
 
@@ -4119,9 +4244,10 @@ struct GlimmerEngine::Impl {
         if (!ws[0].is_uma && !repacked_entries.empty()) {
             uint64_t wddm_b = 0, wddm_u = 0;
             if (hip_compat::query_wddm_local_vram(0, wddm_b, wddm_u) && wddm_b > 0) {
-                const uint64_t guard = 1536ull << 20;
+                const uint64_t guard = paged_batch_active ? (1536ull << 20) : (384ull << 20);
+                const uint64_t target_headroom = paged_batch_active ? (2048ull << 20) : (512ull << 20);
                 if (wddm_u + guard > wddm_b) {
-                    evict_repacked_for_vram(0, static_cast<size_t>((wddm_u + (2048ull << 20)) - wddm_b));
+                    evict_repacked_for_vram(0, static_cast<size_t>((wddm_u + target_headroom) - wddm_b));
                 }
             }
         }

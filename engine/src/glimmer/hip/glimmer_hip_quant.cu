@@ -115,7 +115,13 @@ struct __align__(4) Q81Block {
 static_assert(sizeof(Q81Block) == 36, "Q81Block must be 36 bytes");
 
 // Cleanroom IEEE OCP FP8 E4M3FN saturation conversion (exact, zero CUDA headers).
+// On RDNA4 (gfx1200/gfx1201), uses native 2-instruction hardware v_cvt_pk_fp8_f32!
 __device__ __forceinline__ uint8_t hip_f32_to_fp8_e4m3fn(float x) {
+#if GLIMMER_HIP_IS_GFX12
+    const float c = fminf(fmaxf(x, -448.0f), 448.0f);
+    const unsigned int r = __builtin_amdgcn_cvt_pk_fp8_f32(c, 0.0f, 0u, false);
+    return static_cast<uint8_t>(r & 0xFFu);
+#else
     const uint32_t bits = __float_as_uint(x);
     const uint32_t sign = (bits >> 24) & 0x80u;
     const uint32_t mag  = bits & 0x7FFFFFFFu;
@@ -141,6 +147,7 @@ __device__ __forceinline__ uint8_t hip_f32_to_fp8_e4m3fn(float x) {
     uint32_t code = (e4 << 3) + m3;
     if (code >= 0x7Fu) code = 0x7Eu;
     return static_cast<uint8_t>(sign | code);
+#endif
 }
 
 namespace pdl = strata::glimmer::pdl;

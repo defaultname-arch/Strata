@@ -510,7 +510,13 @@ __device__ __forceinline__ int rp_q3_unpack4(uint32_t sel) {
 // 3-instruction sign expansion & bytewise two's complement for IQ3_XXS / IQ3_S / IQ2_S.
 __device__ __forceinline__ int iq_sign_negate(uint32_t grid, uint32_t s4) {
     const uint32_t t = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
+#if GLIMMER_HIP_IS_RDNA_W32
+    // Single-cycle full-rate v_perm_b32 replaces quarter-rate 4-cycle v_mul_lo_u32 (t * 0xFFu).
+    const uint32_t mask = __builtin_amdgcn_perm(0u, 0x0000FF00u, t);
+    return static_cast<int>((grid ^ mask) + t);
+#else
     return static_cast<int>((grid ^ (t * 0xFFu)) + t);
+#endif
 }
 
 // 2-instruction bytewise (x - 32) for Q6_K codes in [0..63].

@@ -1,3 +1,11 @@
+> **RDNA 4 (`gfx1201`) Optimization Fork (`strata-glimmer`)**
+>
+> This is an unofficial personal fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) optimizing the **Meta Muse-Glimmer 1.5 30B (`strata-glimmer`)** HIP engine for **AMD Radeon RX 9070 XT 16GB (`gfx1201`)** on Windows:
+> - **Prefill**: `568 → 1,182 tok/s` (**~2.08x**, native RDNA 4 FP8 E4M3 WMMA `64x128` + `v_cvt_pk_fp8_f32`)
+> - **Decode**: `36.6 → 54.0 tok/s` in Strata UI / `47.2 → 72.0 tok/s` at 16k ctx (**~1.48–1.53x**, Split-KV FP16 WMMA FlashAttention-2 for `T=1..16` DFlash-2 + `IQ3_XXS`/`IQ3_S`/`Q3_K` ISA/LDS/pipeline fixes)
+>
+> See **[`README_RDNA4.md`](README_RDNA4.md)** for full motivation, benchmarks, Windows build instructions (`build_gfx1201.ps1`), and limitations.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
