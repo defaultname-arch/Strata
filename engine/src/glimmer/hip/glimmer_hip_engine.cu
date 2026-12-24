@@ -428,6 +428,7 @@ struct DeviceWorkspace {
     cudaStream_t stream = nullptr;
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
+    size_t arena_a_bytes = 0;
     // Zero-BLAS cleanroom HIP backend (native Wave32 WMMA + tiled dense GEMMs).
 
     // Dynamic tile dequantization pool (32 MiB double-buffered)
@@ -1190,6 +1191,12 @@ struct GlimmerEngine::Impl {
         } else {
             const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16) ? 256 : 64;
             kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
+            // On RDNA4 solo mode (<=128k ctx, >=12 GiB usable VRAM), chunk=512 halves FP8 weight-tile
+            // dequantization overhead (+32% prefill throughput, ~1,640 tok/s) for only ~75 MiB extra scratch.
+            if (preq.arch_override == GlimmerArchClass::Rdna4 && parallel_slots == 1 &&
+                max_ctx <= 131072 && kMaxChunk == 256 && plan.usable_vram_bytes[0] >= (12ull * kGiB)) {
+                kMaxChunk = 512;
+            }
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
@@ -1519,6 +1526,7 @@ struct GlimmerEngine::Impl {
             const size_t arena_b_floats = static_cast<size_t>(kMaxChunk) *
                                           std::max<size_t>(static_cast<size_t>(I), static_cast<size_t>(H));
             float* arena_a = w.alloc<float>(arena_a_floats);
+            w.arena_a_bytes = arena_a_floats * sizeof(float);
             float* arena_b = w.alloc<float>(arena_b_floats);
             w.q         = arena_a;
             w.k         = w.q + static_cast<size_t>(kMaxChunk) * q_dim;
@@ -2471,6 +2479,75 @@ struct GlimmerEngine::Impl {
         const bool can_fuse_dn = fuse_q8_epi_ffn &&
                                  ((ff_dim & 31) == 0) &&
                                  will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
+        static const bool fused_ffn_q8_on =
+            (std::getenv("GLIMMER_FUSED_FFN_Q8") == nullptr ||
+             std::atoi(std::getenv("GLIMMER_FUSED_FFN_Q8")) != 0);
+        const size_t gate_f32_aligned =
+            (static_cast<size_t>(T) * static_cast<size_t>(ff_dim) * sizeof(float) + 15u) & ~15ull;
+        const size_t down_q8_bytes =
+            static_cast<size_t>(T) * static_cast<size_t>(ff_dim >> 5) * 36u;
+        const bool can_fused_up_q8 =
+            fused_ffn_q8_on && can_fuse_dn && T >= 4 && T <= 16 && allow_tc16(w) &&
+            (H & 255) == 0 && (ff_dim & 63) == 0 &&
+            (gate_f32_aligned + down_q8_bytes <= w.arena_a_bytes) &&
+            !lw.wffn_up.nvfp4_prepacked && !lw.wffn_down.nvfp4_prepacked &&
+            lw.wffn_up.nvfp4_scale == 1.0f && lw.wffn_down.nvfp4_scale == 1.0f &&
+            hip_wmma::supports_int8_qtype(lw.wffn_up.qtype) &&
+            lw.wffn_up.qtype != 8 && lw.wffn_up.qtype != 40 && lw.wffn_up.qtype != 42 &&
+            hip_wmma::supports_int8_qtype(lw.wffn_down.qtype);
+
+        if (can_fused_up_q8) {
+            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
+            void* ffn_q8_dst = reinterpret_cast<uint8_t*>(w.ffn_g) + gate_f32_aligned;
+            const bool time_up = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+            if (time_up) cudaEventRecord(ev_op0.get(), w.stream);
+            if (!hip_wmma::dispatch_int8_silu_q8_1(
+                    lw.wffn_up.qtype, lw.wffn_up.d_ptr, w.q8_1, w.ffn_g, ffn_q8_dst,
+                    H, ff_dim, T, w.stream)) {
+                throw std::runtime_error("dispatch_int8_silu_q8_1 failed on layer " + std::to_string(l));
+            }
+            if (time_up) {
+                cudaEventRecord(ev_op1.get(), w.stream);
+                cudaEventSynchronize(ev_op1.get());
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                op_stats[3].ms += ms;
+                op_stats[3].calls += 1;
+                op_stats[3].bytes += static_cast<double>(lw.wffn_up.bytes);
+                if (lw.wffn_up.qtype >= 0 && lw.wffn_up.qtype < 64) {
+                    qtype_stats[lw.wffn_up.qtype].ms += ms;
+                    qtype_stats[lw.wffn_up.qtype].calls += 1;
+                    qtype_stats[lw.wffn_up.qtype].bytes += static_cast<double>(lw.wffn_up.bytes);
+                }
+            }
+            prof_op_cat = 4;
+            const bool time_dn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+            if (time_dn) cudaEventRecord(ev_op0.get(), w.stream);
+            if (!hip_wmma::dispatch_int8(
+                    lw.wffn_down.qtype, lw.wffn_down.d_ptr, ffn_q8_dst, w.branch,
+                    ff_dim, H, T, w.stream, w.kv_part_o, w.kv_part_o_floats)) {
+                throw std::runtime_error("dispatch_int8 ffn_down failed on layer " + std::to_string(l));
+            }
+            if (time_dn) {
+                cudaEventRecord(ev_op1.get(), w.stream);
+                cudaEventSynchronize(ev_op1.get());
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                op_stats[4].ms += ms;
+                op_stats[4].calls += 1;
+                op_stats[4].bytes += static_cast<double>(lw.wffn_down.bytes);
+                if (lw.wffn_down.qtype >= 0 && lw.wffn_down.qtype < 64) {
+                    qtype_stats[lw.wffn_down.qtype].ms += ms;
+                    qtype_stats[lw.wffn_down.qtype].calls += 1;
+                    qtype_stats[lw.wffn_down.qtype].bytes += static_cast<double>(lw.wffn_down.bytes);
+                }
+            }
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+            prof_op_cat = -1;
+            return;
+        }
+
         bool reuse_dn = false;
         project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
@@ -3672,7 +3749,23 @@ struct GlimmerEngine::Impl {
 
             if (use_kv_split && w.kv_part_o != nullptr &&
                 dc.n_head == 32 && dc.n_kv == 8 && dc.head_dim == 128 && M <= kMaxDraft) {
-                if (false) {} else {
+                static const bool draft_fa_wmma =
+                    (std::getenv("GLIMMER_DRAFT_FA_WMMA") == nullptr ||
+                     std::atoi(std::getenv("GLIMMER_DRAFT_FA_WMMA")) != 0);
+                static const int df_splits = []() {
+                    const char* e = std::getenv("GLIMMER_DF_SPLITS");
+                    return (e && *e) ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e))) : 16;
+                }();
+                if (draft_fa_wmma && w.has_wmma &&
+                    hip_fa::launch_flash_split_gqa4_wmma(
+                        w.q, w.df_cache_k[l], w.df_cache_v[l],
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                        w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim,
+                        dsw, dcap, attn_scale, df_splits, df_splits, w.stream)) {
+                    kernels::launch_gqa_split_reduce(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                        M, dc.n_head, dc.head_dim, df_splits, df_splits, w.stream);
+                } else {
                     constexpr int kDfSplits = 8;
                     const dim3 df_g1(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>((M + 1) / 2), kDfSplits);
                     if (use_fast_exp2) {
@@ -3718,22 +3811,49 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
-            project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
-
             const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
                                   !dl.wffn_down.nvfp4_prepacked &&
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
-            if (dn_quant) {
-                kernels::launch_swiglu_quant_q8_1(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), M * I, false, w.stream);
-                w.q8_1_valid = true;
+            const size_t df_gate_aligned =
+                (static_cast<size_t>(M) * static_cast<size_t>(I) * sizeof(float) + 15u) & ~15ull;
+            const size_t df_down_q8_bytes =
+                static_cast<size_t>(M) * static_cast<size_t>(I >> 5) * 36u;
+            const bool can_df_fused_up_q8 =
+                gu_quant && dn_quant && M <= 16 && allow_tc16(w) &&
+                (H & 255) == 0 && (I & 63) == 0 &&
+                (df_gate_aligned + df_down_q8_bytes <= w.arena_a_bytes) &&
+                dl.wffn_up.nvfp4_scale == 1.0f && dl.wffn_down.nvfp4_scale == 1.0f &&
+                hip_wmma::supports_int8_qtype(dl.wffn_up.qtype) &&
+                dl.wffn_up.qtype != 8 && dl.wffn_up.qtype != 40 && dl.wffn_up.qtype != 42 &&
+                hip_wmma::supports_int8_qtype(dl.wffn_down.qtype);
+            if (can_df_fused_up_q8) {
+                project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
+                void* df_q8_dst = reinterpret_cast<uint8_t*>(w.ffn_g) + df_gate_aligned;
+                if (!hip_wmma::dispatch_int8_silu_q8_1(
+                        dl.wffn_up.qtype, dl.wffn_up.d_ptr, w.q8_1, w.ffn_g, df_q8_dst,
+                        H, I, M, w.stream) ||
+                    !hip_wmma::dispatch_int8(
+                        dl.wffn_down.qtype, dl.wffn_down.d_ptr, df_q8_dst, w.branch,
+                        I, H, M, w.stream, w.kv_part_o, w.kv_part_o_floats)) {
+                    throw std::runtime_error("draft fused FFN failed on layer " + std::to_string(l));
+                }
+                w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else {
-                kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
-                    w.ffn_g, w.ffn_u, M * I);
+                project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
+                project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
+
+                if (dn_quant) {
+                    kernels::launch_swiglu_quant_q8_1(
+                        w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), M * I, false, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                } else {
+                    kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
+                        w.ffn_g, w.ffn_u, M * I);
+                }
+                project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
             }
-            project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
 
             // Fused post-FFN conv(side=1) + residual add + next layer attn_norm (or output_norm rows 1..15)!
             const bool last_df = (l == dc.n_layers - 1);
