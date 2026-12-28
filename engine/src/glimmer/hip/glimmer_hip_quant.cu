@@ -150,6 +150,24 @@ __device__ __forceinline__ uint8_t hip_f32_to_fp8_e4m3fn(float x) {
 #endif
 }
 
+// Pack 4 FP32 values into 4 FP8 E4M3FN bytes in a single uint32_t (2x v_cvt_pk_fp8_f32 on gfx12!).
+__device__ __forceinline__ uint32_t hip_pack4_fp8_e4m3fn(float f0, float f1, float f2, float f3) {
+#if GLIMMER_HIP_IS_GFX12
+    const float c0 = fminf(fmaxf(f0, -448.0f), 448.0f);
+    const float c1 = fminf(fmaxf(f1, -448.0f), 448.0f);
+    const float c2 = fminf(fmaxf(f2, -448.0f), 448.0f);
+    const float c3 = fminf(fmaxf(f3, -448.0f), 448.0f);
+    unsigned int r = __builtin_amdgcn_cvt_pk_fp8_f32(c0, c1, 0u, false);
+    r = __builtin_amdgcn_cvt_pk_fp8_f32(c2, c3, r, true);
+    return static_cast<uint32_t>(r);
+#else
+    return static_cast<uint32_t>(hip_f32_to_fp8_e4m3fn(f0)) |
+           (static_cast<uint32_t>(hip_f32_to_fp8_e4m3fn(f1)) << 8) |
+           (static_cast<uint32_t>(hip_f32_to_fp8_e4m3fn(f2)) << 16) |
+           (static_cast<uint32_t>(hip_f32_to_fp8_e4m3fn(f3)) << 24);
+#endif
+}
+
 namespace pdl = strata::glimmer::pdl;
 namespace hip_dev = strata::glimmer::hip_dev;
 __device__ __forceinline__ float kq_bf16_to_f32(__nv_bfloat16 x) {
@@ -4298,6 +4316,17 @@ k_dequant_q3k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
     const float d = ld_f16_f32(p + 108);
     const uint8_t hm = __ldg(p + lane);
     const int sub = lane >> 4;
+    // Hoist the 12 scale bytes once per lane instead of 16x inner-loop __ldg calls!
+    const uint32_t scw0 = ld_u32_a2(p + 96);
+    const uint32_t scw1 = ld_u32_a2(p + 100);
+    const uint32_t scwh = ld_u32_a2(p + 104);
+    const uint32_t sc_words[4] = {
+        (scw0 & 0x0F0F0F0Fu) | (((scwh >> 0) & 0x03030303u) << 4),
+        (scw1 & 0x0F0F0F0Fu) | (((scwh >> 2) & 0x03030303u) << 4),
+        ((scw0 >> 4) & 0x0F0F0F0Fu) | (((scwh >> 4) & 0x03030303u) << 4),
+        ((scw1 >> 4) & 0x0F0F0F0Fu) | (((scwh >> 6) & 0x03030303u) << 4)
+    };
+    const float d_eff = std::is_same<DstT, uint8_t>::value ? (d * fp8_scale) : d;
     DstT* y = dst + sb * 256;
     #pragma unroll
     for (int n = 0; n < 2; ++n) {
@@ -4308,12 +4337,12 @@ k_dequant_q3k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
             const int hb = (hm >> (4 * n + s)) & 1;
             const int q  = hb ? lo : (lo - 4);
             const int t  = 8 * n + 2 * s + sub;
-            const uint8_t sb_lo = __ldg(p + 96 + (t & 7));
-            const uint8_t sb_hi = __ldg(p + 104 + (t & 3));
-            const int lo4 = (t < 8) ? (sb_lo & 15) : (sb_lo >> 4);
-            const int hi2 = (sb_hi >> (2 * (t >> 2))) & 3;
-            const int sc  = (lo4 | (hi2 << 4)) - 32;
-            y[128 * n + 32 * s + lane] = cvt_f32_dst<DstT>(d * (float)(sc * q), fp8_scale);
+            const int sc = static_cast<int>((sc_words[t >> 2] >> (8 * (t & 3))) & 0xFFu) - 32;
+            if constexpr (std::is_same<DstT, uint8_t>::value) {
+                y[128 * n + 32 * s + lane] = hip_f32_to_fp8_e4m3fn(d_eff * (float)(sc * q));
+            } else {
+                y[128 * n + 32 * s + lane] = cvt_f32_dst<DstT>(d_eff * (float)(sc * q), fp8_scale);
+            }
         }
     }
 }
@@ -4335,15 +4364,13 @@ k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
 template <typename DstT>
 __device__ __forceinline__ void kq_store4_signed(DstT* y, uint32_t g, uint8_t signs4, float scale, float fp8_scale) {
     if constexpr (std::is_same<DstT, uint8_t>::value) {
-        uint32_t p = 0u;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            int v = (int)((g >> (8 * k)) & 0xFFu);
-            if (signs4 & (1u << k)) v = -v;
-            const uint8_t f8 = hip_f32_to_fp8_e4m3fn(scale * (float)v * fp8_scale);
-            p |= (static_cast<uint32_t>(f8) << (8 * k));
-        }
-        *reinterpret_cast<uint32_t*>(y) = p;
+        const float sf = scale * fp8_scale;
+        const uint32_t sv = static_cast<uint32_t>(hip_dev::iq_sign_negate(g, static_cast<uint32_t>(signs4)));
+        const float f0 = sf * static_cast<float>(static_cast<int8_t>(sv & 0xFFu));
+        const float f1 = sf * static_cast<float>(static_cast<int8_t>((sv >> 8) & 0xFFu));
+        const float f2 = sf * static_cast<float>(static_cast<int8_t>((sv >> 16) & 0xFFu));
+        const float f3 = sf * static_cast<float>(static_cast<int8_t>(sv >> 24));
+        *reinterpret_cast<uint32_t*>(y) = hip_pack4_fp8_e4m3fn(f0, f1, f2, f3);
     } else {
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -4370,8 +4397,8 @@ k_dequant_iq2xs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t
     const uint8_t scb = __ldg(p + 66u + ib32);
     const uint8_t sc4 = (l < 2) ? (scb & 0xFu) : (scb >> 4);
     const float scale = d * (0.5f + (float)sc4) * 0.25f;
-    const uint64_t grid = iq::c_iq2xs_grid[q16 & 511u];
-    const uint8_t signs = iq::c_ksigns_iq2xs[q16 >> 9];
+    const uint64_t grid = __ldg(&iq::c_iq2xs_grid[q16 & 511u]);
+    const uint8_t signs = kq_ksigns_iq2xs(q16 >> 9);
     DstT* y = dst + sb * 256 + q_off;
     kq_store4_signed(y, (uint32_t)grid, signs & 0xFu, scale, fp8_scale);
     kq_store4_signed(y + 4, (uint32_t)(grid >> 32), (signs >> 4) & 0xFu, scale, fp8_scale);
@@ -4392,7 +4419,7 @@ k_dequant_iq2s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     const uint8_t q0 = __ldg(p + 2u + (size_t)(ib32 * 4 + l));
     const uint8_t qh = __ldg(p + 66u + (size_t)ib32);
     const uint32_t gidx = (uint32_t)q0 | (((uint32_t)(qh >> (2 * l)) & 3u) << 8);
-    const uint64_t grid = iq::c_iq2s_grid[gidx];
+    const uint64_t grid = __ldg(&iq::c_iq2s_grid[gidx]);
     const uint8_t sbyte = __ldg(p + 34u + (size_t)(ib32 * 4 + l));
     const uint8_t scb = __ldg(p + 74u + (size_t)ib32);
     const float scale = d * (0.5f + (float)((l < 2) ? (scb & 0xFu) : (scb >> 4))) * 0.25f;
@@ -4413,11 +4440,12 @@ k_dequant_iq3xxs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_
     const int ib32 = lane >> 2, l = lane & 3;
     const int q_off = (ib32 << 5) + (l << 3);
     const float d = ld_f16_f32(p);
-    const uint32_t g0 = iq::c_iq3xxs_grid[__ldg(p + 2u + (size_t)ib32 * 8u + (size_t)(2 * l))];
-    const uint32_t g1 = iq::c_iq3xxs_grid[__ldg(p + 2u + (size_t)ib32 * 8u + (size_t)(2 * l + 1))];
+    const uint16_t p01 = ld_u16(p + 2u + (size_t)ib32 * 8u + (size_t)(2 * l));
+    const uint32_t g0 = __ldg(&iq::c_iq3xxs_grid[p01 & 0xFFu]);
+    const uint32_t g1 = __ldg(&iq::c_iq3xxs_grid[p01 >> 8]);
     const uint32_t aux1 = ld_u32_a2(p + 66u + (size_t)ib32 * 4u);
     const float scale = d * (0.5f + (float)(aux1 >> 28)) * 0.5f;
-    const uint8_t signs = iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+    const uint8_t signs = kq_ksigns_iq2xs((aux1 >> (7 * l)) & 127u);
     DstT* y = dst + sb * 256 + q_off;
     kq_store4_signed(y, g0, signs & 0xFu, scale, fp8_scale);
     kq_store4_signed(y + 4, g1, (signs >> 4) & 0xFu, scale, fp8_scale);
@@ -4436,10 +4464,11 @@ k_dequant_iq3s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     const int q_off = (ib32 << 5) + (l << 3);
     const float d = ld_f16_f32(p);
     const uint8_t qh = __ldg(p + 66u + (size_t)ib32);
-    const uint32_t i0 = (uint32_t)__ldg(p + 2u + (size_t)(ib32 * 8 + 2 * l))     | (((uint32_t)(qh >> (2 * l))     & 1u) << 8);
-    const uint32_t i1 = (uint32_t)__ldg(p + 2u + (size_t)(ib32 * 8 + 2 * l + 1)) | (((uint32_t)(qh >> (2 * l + 1)) & 1u) << 8);
-    const uint32_t g0 = iq::c_iq3s_grid[i0];
-    const uint32_t g1 = iq::c_iq3s_grid[i1];
+    const uint16_t p01 = ld_u16(p + 2u + (size_t)(ib32 * 8 + 2 * l));
+    const uint32_t i0 = (uint32_t)(p01 & 0xFFu) | (((uint32_t)(qh >> (2 * l))     & 1u) << 8);
+    const uint32_t i1 = (uint32_t)(p01 >> 8)    | (((uint32_t)(qh >> (2 * l + 1)) & 1u) << 8);
+    const uint32_t g0 = __ldg(&iq::c_iq3s_grid[i0]);
+    const uint32_t g1 = __ldg(&iq::c_iq3s_grid[i1]);
     const uint8_t sbyte = __ldg(p + 74u + (size_t)(ib32 * 4 + l));
     const uint8_t scb = __ldg(p + 106u + (size_t)(ib32 >> 1));
     const uint8_t sc4 = (ib32 & 1) ? (scb >> 4) : (scb & 0xFu);
@@ -4510,10 +4539,29 @@ k_dequant_q2k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
     const float ml = dmin * (float)(scb >> 4);
     const uint8_t* qp = p + 16u + (size_t)(32 * n + hf * 16 + sub8 * 8);
     DstT* y = dst + sb * 256 + q_off;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const uint8_t q = (__ldg(qp + k) >> shift) & 3u;
-        y[k] = cvt_f32_dst<DstT>(fmaf(dl, (float)q, -ml), fp8_scale);
+    if constexpr (std::is_same<DstT, uint8_t>::value) {
+        const float dlf = dl * fp8_scale;
+        const float mlf = ml * fp8_scale;
+        const uint32_t q0 = ld_u32_a2(qp + 0);
+        const uint32_t q1 = ld_u32_a2(qp + 4);
+        const uint32_t p0 = hip_pack4_fp8_e4m3fn(
+            fmaf(dlf, (float)((q0 >> shift) & 3u), -mlf),
+            fmaf(dlf, (float)((q0 >> (8 + shift)) & 3u), -mlf),
+            fmaf(dlf, (float)((q0 >> (16 + shift)) & 3u), -mlf),
+            fmaf(dlf, (float)((q0 >> (24 + shift)) & 3u), -mlf));
+        const uint32_t p1 = hip_pack4_fp8_e4m3fn(
+            fmaf(dlf, (float)((q1 >> shift) & 3u), -mlf),
+            fmaf(dlf, (float)((q1 >> (8 + shift)) & 3u), -mlf),
+            fmaf(dlf, (float)((q1 >> (16 + shift)) & 3u), -mlf),
+            fmaf(dlf, (float)((q1 >> (24 + shift)) & 3u), -mlf));
+        *reinterpret_cast<uint32_t*>(y + 0) = p0;
+        *reinterpret_cast<uint32_t*>(y + 4) = p1;
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t q = (__ldg(qp + k) >> shift) & 3u;
+            y[k] = cvt_f32_dst<DstT>(fmaf(dl, (float)q, -ml), fp8_scale);
+        }
     }
 }
 
@@ -4532,8 +4580,8 @@ k_dequant_iq2xxs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_
     const uint32_t aux0 = ld_u32_a2(p + 2u + (size_t)ib32 * 8u);
     const uint32_t aux1 = ld_u32_a2(p + 6u + (size_t)ib32 * 8u);
     const float scale = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
-    const uint64_t grid = iq::c_iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-    const uint8_t signs = iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+    const uint64_t grid = __ldg(&iq::c_iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu]);
+    const uint8_t signs = kq_ksigns_iq2xs((aux1 >> (7 * l)) & 127u);
     DstT* y = dst + sb * 256 + q_off;
     kq_store4_signed(y, (uint32_t)grid, signs & 0xFu, scale, fp8_scale);
     kq_store4_signed(y + 4, (uint32_t)(grid >> 32), (signs >> 4) & 0xFu, scale, fp8_scale);
@@ -4559,11 +4607,29 @@ k_dequant_iq4xs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t
     const float scale = d * (float)(ls - 32);
     const uint8_t* qp = p + 8u + (size_t)(ib * 16 + sub8 * 8);
     DstT* y = dst + sb * 256 + q_off;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const uint8_t b = __ldg(qp + k);
-        const int8_t v = iq::c_kvalues_iq4nl[hi_nib ? (b >> 4) : (b & 15u)];
-        y[k] = cvt_f32_dst<DstT>(scale * (float)v, fp8_scale);
+    if constexpr (std::is_same<DstT, uint8_t>::value) {
+        const float sf = scale * fp8_scale;
+        const uint32_t raw0 = ld_u32_a2(qp + 0);
+        const uint32_t raw1 = ld_u32_a2(qp + 4);
+        const uint32_t u0 = kq_unpack_iq4nl_4(raw0, hi_nib != 0);
+        const uint32_t u1 = kq_unpack_iq4nl_4(raw1, hi_nib != 0);
+        *reinterpret_cast<uint32_t*>(y + 0) = hip_pack4_fp8_e4m3fn(
+            sf * static_cast<float>(static_cast<int8_t>(u0 & 0xFFu)),
+            sf * static_cast<float>(static_cast<int8_t>((u0 >> 8) & 0xFFu)),
+            sf * static_cast<float>(static_cast<int8_t>((u0 >> 16) & 0xFFu)),
+            sf * static_cast<float>(static_cast<int8_t>(u0 >> 24)));
+        *reinterpret_cast<uint32_t*>(y + 4) = hip_pack4_fp8_e4m3fn(
+            sf * static_cast<float>(static_cast<int8_t>(u1 & 0xFFu)),
+            sf * static_cast<float>(static_cast<int8_t>((u1 >> 8) & 0xFFu)),
+            sf * static_cast<float>(static_cast<int8_t>((u1 >> 16) & 0xFFu)),
+            sf * static_cast<float>(static_cast<int8_t>(u1 >> 24)));
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t b = __ldg(qp + k);
+            const int8_t v = iq::c_kvalues_iq4nl[hi_nib ? (b >> 4) : (b & 15u)];
+            y[k] = cvt_f32_dst<DstT>(scale * (float)v, fp8_scale);
+        }
     }
 }
 

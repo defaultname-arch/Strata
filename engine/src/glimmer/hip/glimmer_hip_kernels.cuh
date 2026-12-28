@@ -4950,6 +4950,129 @@ __device__ __forceinline__ void block_extract_top64(
     __syncthreads();
 }
 
+// Stage-1 parallel Split-Vocab Top-K (1 <= K <= 64) extractor for Leviathan / Exp-Race verification.
+// Launches (num_splits, count) blocks = 256 blocks on RX 9070 XT (4 blocks/CU vs 16 blocks total!).
+// Strict total order (score desc, token_id asc) guarantees bit-exact match with single-block block_extract_top64.
+__global__ void k_extract_top64_s1(
+    const float* __restrict__ logits,     // [count, vocab]
+    DraftCand* __restrict__ part_top64,   // [count, num_splits, 64]
+    int vocab, int K, int num_splits) {
+    const int split = static_cast<int>(blockIdx.x);
+    const int row   = static_cast<int>(blockIdx.y);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int lane  = tid & 31;
+    const int warp  = tid >> 5;
+    const float* lr = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+
+    __shared__ DraftCand s_wtop[8][64];
+    s_wtop[warp][lane]      = DraftCand{-INFINITY, 0x7fffffff};
+    s_wtop[warp][lane + 32] = DraftCand{-INFINITY, 0x7fffffff};
+    __syncwarp();
+
+    float thresh = -INFINITY;
+    int last_id = 0x7fffffff;
+
+    auto feed_val = [&](float v, int idx) {
+        const bool hit = (idx < vocab) && !isnan(v) && ((v > thresh) || (v == thresh && idx < last_id));
+        uint32_t mask = __ballot_sync(0xffffffffu, hit);
+        while (mask) {
+            const int src = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            const float cv = __shfl_sync(0xffffffffu, v, src);
+            const int cid = __shfl_sync(0xffffffffu, idx, src);
+            warp_insert_top64(s_wtop[warp], K, cv, cid, thresh, last_id);
+        }
+    };
+
+    const bool aligned4 = ((vocab & 3) == 0) && ((reinterpret_cast<uintptr_t>(lr) & 15u) == 0);
+    if (aligned4) {
+        const int n4 = vocab >> 2;
+        const int i4_start = (n4 * split) / num_splits;
+        const int i4_end   = (n4 * (split + 1)) / num_splits;
+        const float4* lr4 = reinterpret_cast<const float4*>(lr);
+        for (int base = i4_start; base < i4_end; base += 256) {
+            const int i4 = base + tid;
+            const float4 v4 = (i4 < i4_end)
+                ? __ldg(lr4 + i4)
+                : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            const int id0 = i4 << 2;
+            feed_val(v4.x, id0);
+            feed_val(v4.y, id0 + 1);
+            feed_val(v4.z, id0 + 2);
+            feed_val(v4.w, id0 + 3);
+        }
+    } else {
+        const int v_start = (vocab * split) / num_splits;
+        const int v_end   = (vocab * (split + 1)) / num_splits;
+        for (int base = v_start; base < v_end; base += 256) {
+            const int i = base + tid;
+            const float v = (i < v_end) ? __ldg(lr + i) : -INFINITY;
+            feed_val(v, i);
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+#pragma unroll 1
+        for (int w = 1; w < 8; ++w) {
+#pragma unroll 1
+            for (int j = 0; j < K; ++j) {
+                const DraftCand c = s_wtop[w][j];
+                if (c.score < thresh || (c.score == thresh && c.id >= last_id)) break;
+                warp_insert_top64(s_wtop[0], K, c.score, c.id, thresh, last_id);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < K) {
+        part_top64[(static_cast<size_t>(row) * static_cast<size_t>(num_splits) + static_cast<size_t>(split)) * 64u + tid] =
+            s_wtop[0][tid];
+    }
+}
+
+// Stage-2 merge of num_splits partial Top-K lists into s_wtop[0][0..K-1] (bit-exact with block_extract_top64).
+__device__ __forceinline__ void block_merge_top64_splits(
+    const DraftCand* __restrict__ part_top64, int row, int num_splits, int K, DraftCand s_wtop[8][64]) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    s_wtop[warp][lane]      = DraftCand{-INFINITY, 0x7fffffff};
+    s_wtop[warp][lane + 32] = DraftCand{-INFINITY, 0x7fffffff};
+    __syncwarp();
+
+    float thresh = -INFINITY;
+    int last_id = 0x7fffffff;
+
+    for (int s = warp; s < num_splits; s += 8) {
+        const DraftCand* src = part_top64 +
+            (static_cast<size_t>(row) * static_cast<size_t>(num_splits) + static_cast<size_t>(s)) * 64u;
+#pragma unroll 1
+        for (int j = 0; j < K; ++j) {
+            const DraftCand c = src[j];
+            if (c.score < thresh || (c.score == thresh && c.id >= last_id)) break;
+            if (!isnan(c.score) && c.id >= 0 && c.id < 0x7fffffff) {
+                warp_insert_top64(s_wtop[warp], K, c.score, c.id, thresh, last_id);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+#pragma unroll 1
+        for (int w = 1; w < 8; ++w) {
+#pragma unroll 1
+            for (int j = 0; j < K; ++j) {
+                const DraftCand c = s_wtop[w][j];
+                if (c.score < thresh || (c.score == thresh && c.id >= last_id)) break;
+                warp_insert_top64(s_wtop[0], K, c.score, c.id, thresh, last_id);
+            }
+        }
+    }
+    __syncthreads();
+}
+
 // Order-preserving IEEE-754 float <-> uint32_t mapping for exact finite/infinite bisection.
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     if (f == 0.0f) f = 0.0f; // canonicalize -0.0f -> +0.0f
@@ -5130,7 +5253,8 @@ __global__ void k_verify_leviathan(
     int32_t* __restrict__ out_ids,          // [count]
     int32_t* __restrict__ out_accept,       // [count]
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint32_t step_idx) {
+    uint64_t seed, uint32_t step_idx,
+    const DraftCand* __restrict__ pre_top64 = nullptr, int top64_splits = 0) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     __shared__ float s_buf[8];
@@ -5164,7 +5288,11 @@ __global__ void k_verify_leviathan(
     };
 
     if (top_k > 0 && top_k <= 64 && top_k < vocab) {
-        block_extract_top64(lr, vocab, top_k, s_wtop);
+        if (pre_top64 != nullptr && top64_splits > 0) {
+            block_merge_top64_splits(pre_top64, row, top64_splits, top_k, s_wtop);
+        } else {
+            block_extract_top64(lr, vocab, top_k, s_wtop);
+        }
         if (tid == 0) {
             const float row_max = s_wtop[0][0].score;
             if (isnan(row_max) || row_max <= -INFINITY) {
@@ -5574,7 +5702,8 @@ __global__ void k_verify_exp_race(
     int32_t* __restrict__ out_ids,          // [count]
     int32_t* __restrict__ out_accept,       // [count] or nullptr
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint64_t pos0) {
+    uint64_t seed, uint64_t pos0,
+    const DraftCand* __restrict__ pre_top64 = nullptr, int top64_splits = 0) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     const bool has_draft = (draft_ids != nullptr && row < static_cast<int>(gridDim.x) - 1);
@@ -5591,7 +5720,11 @@ __global__ void k_verify_exp_race(
     __shared__ int s_nkeep;
 
     if (top_k > 0 && top_k <= 64 && top_k < vocab) {
-        block_extract_top64(lr, vocab, top_k, s_wtop);
+        if (pre_top64 != nullptr && top64_splits > 0) {
+            block_merge_top64_splits(pre_top64, row, top64_splits, top_k, s_wtop);
+        } else {
+            block_extract_top64(lr, vocab, top_k, s_wtop);
+        }
         if (tid == 0) {
             const float row_max = s_wtop[0][0].score;
             if (isnan(row_max) || row_max <= -INFINITY) {
@@ -6050,6 +6183,152 @@ inline void launch_dflash_selector_chain15(
     cudaStream_t stream) {
     pdl::launch(k_dflash_selector_chain15, dim3(1), dim3(512), 0, stream,
                 pred_cb, succ_cb, cand, gate, out_ids, out_cand_q, d_anchor, rank, vocab, cand_cnt);
+}
+
+// Direct Q4_K (144 B per 256-elem block) GPU DFlash-2 chain selector:
+// Uses 55.5 MiB VRAM instead of 197.3 MiB BF16 (3.56x smaller!) and eliminates Host-RAM syncs!
+__global__ void k_dflash_selector_chain15_q4k(
+    const uint8_t* __restrict__ pred_q4k,   // [vocab, (rank / 256) * 144]
+    const uint8_t* __restrict__ succ_q4k,   // [vocab, (rank / 256) * 144]
+    const DraftCand* GLIMMER_PDL_RESTRICT cand,
+    const float* __restrict__ gate,
+    int32_t* GLIMMER_PDL_RESTRICT out_ids,
+    float* GLIMMER_PDL_RESTRICT out_cand_q,
+    const int32_t* GLIMMER_PDL_RESTRICT d_anchor,
+    int rank, int vocab,
+    const uint8_t* GLIMMER_PDL_RESTRICT cand_cnt = nullptr) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    __shared__ float s_scores[2][16];
+    __shared__ int32_t s_cand_id[2][16];
+    __shared__ uint8_t s_cand_real[2][16];
+
+    pdl::wait();
+    pdl::trigger();
+
+    const int n_sb = rank >> 8;
+    const size_t row_bytes = static_cast<size_t>(n_sb) * 144u;
+
+    int32_t pred_id = pdl::ld_act(d_anchor);
+    if (pred_id < 0 || pred_id >= vocab) pred_id = 0;
+    if (warp == 0 && lane == 0) out_ids[0] = pred_id;
+
+    for (int r = 0; r < 15; ++r) {
+        const int buf = r & 1;
+        const int row_cnt = cand_cnt ? static_cast<int>(pdl::ld_act(cand_cnt + r)) : 16;
+        const DraftCand* cp = cand + r * 16 + warp;
+        const DraftCand succ{pdl::ld_act(&cp->score), pdl::ld_act(&cp->id)};
+        const bool real_cand = (warp < row_cnt && succ.id >= 0 && succ.id < vocab && !isnan(succ.score));
+        float v = 0.0f;
+        if (real_cand) {
+            const uint8_t* p_row = pred_q4k + static_cast<size_t>(pred_id) * row_bytes;
+            const uint8_t* s_row = succ_q4k + static_cast<size_t>(succ.id) * row_bytes;
+            const float* g_row = gate + static_cast<size_t>(r) * rank;
+            for (int sb = 0; sb < n_sb; ++sb) {
+                const uint8_t* pb = p_row + static_cast<size_t>(sb) * 144u;
+                const uint8_t* sblk = s_row + static_cast<size_t>(sb) * 144u;
+                const uint4 ph = __ldg(reinterpret_cast<const uint4*>(pb));
+                const uint4 sh = __ldg(reinterpret_cast<const uint4*>(sblk));
+                const float pd    = __half2float(__ushort_as_half(static_cast<uint16_t>(ph.x & 0xFFFFu)));
+                const float pdmin = __half2float(__ushort_as_half(static_cast<uint16_t>(ph.x >> 16)));
+                const float sd    = __half2float(__ushort_as_half(static_cast<uint16_t>(sh.x & 0xFFFFu)));
+                const float sdmin = __half2float(__ushort_as_half(static_cast<uint16_t>(sh.x >> 16)));
+                const float* gb = g_row + sb * 256;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t bitsh = static_cast<uint32_t>(g & 1) * 16u;
+                    const bool hi = (g >= 2);
+                    const uint32_t pa0 = ph.y >> bitsh, pa1 = ph.z >> bitsh, pa2 = ph.w >> bitsh;
+                    const uint32_t pscp = hi ? ((pa2 & 0x0F0Fu) | (((pa0 >> 6) & 0x0303u) << 4)) : (pa0 & 0x3F3Fu);
+                    const uint32_t pmnp = hi ? (((pa2 >> 4) & 0x0F0Fu) | (((pa1 >> 6) & 0x0303u) << 4)) : (pa1 & 0x3F3Fu);
+                    const float pd0 = pd * static_cast<float>(pscp & 0xFFu),         pm0 = pdmin * static_cast<float>(pmnp & 0xFFu);
+                    const float pd1 = pd * static_cast<float>((pscp >> 8) & 0xFFu),  pm1 = pdmin * static_cast<float>((pmnp >> 8) & 0xFFu);
+
+                    const uint32_t sa0 = sh.y >> bitsh, sa1 = sh.z >> bitsh, sa2 = sh.w >> bitsh;
+                    const uint32_t sscp = hi ? ((sa2 & 0x0F0Fu) | (((sa0 >> 6) & 0x0303u) << 4)) : (sa0 & 0x3F3Fu);
+                    const uint32_t smnp = hi ? (((sa2 >> 4) & 0x0F0Fu) | (((sa1 >> 6) & 0x0303u) << 4)) : (sa1 & 0x3F3Fu);
+                    const float sd0 = sd * static_cast<float>(sscp & 0xFFu),         sm0 = sdmin * static_cast<float>(smnp & 0xFFu);
+                    const float sd1 = sd * static_cast<float>((sscp >> 8) & 0xFFu),  sm1 = sdmin * static_cast<float>((smnp >> 8) & 0xFFu);
+
+                    const uint8_t pq = __ldg(pb   + 16 + 32 * g + lane);
+                    const uint8_t sq = __ldg(sblk + 16 + 32 * g + lane);
+                    const float g0 = __ldg(gb + 64 * g + lane);
+                    const float g1 = __ldg(gb + 64 * g + 32 + lane);
+                    const float pv0 = fmaf(pd0, static_cast<float>(pq & 15u), -pm0);
+                    const float sv0 = fmaf(sd0, static_cast<float>(sq & 15u), -sm0);
+                    const float pv1 = fmaf(pd1, static_cast<float>(pq >> 4),  -pm1);
+                    const float sv1 = fmaf(sd1, static_cast<float>(sq >> 4),  -sm1);
+                    v = fmaf(pv0 * g0, sv0, v);
+                    v = fmaf(pv1 * g1, sv1, v);
+                }
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        }
+        if (lane == 0) {
+            s_scores[buf][warp] = real_cand ? (succ.score + v) : -INFINITY;
+            s_cand_id[buf][warp] = real_cand ? succ.id : 0;
+            s_cand_real[buf][warp] = real_cand ? 1u : 0u;
+        }
+        __syncthreads();
+
+        const bool l_real = (lane < 16) && (s_cand_real[buf][lane] != 0u);
+        const float l_score = (lane < 16) ? s_scores[buf][lane] : -INFINITY;
+        const int l_id = (lane < 16) ? s_cand_id[buf][lane] : 0;
+        int bval = (l_real && !isnan(l_score)) ? 1 : 0;
+        float bv = bval ? l_score : -INFINITY;
+        int bi = bval ? lane : 0;
+        int bid = bval ? l_id : 0;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            const int oval = __shfl_xor_sync(0xffffffffu, bval, off);
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            const int oid = __shfl_xor_sync(0xffffffffu, bid, off);
+            if (oval && (!bval || ov > bv || (ov == bv && oid < bid))) {
+                bval = oval; bv = ov; bi = oi; bid = oid;
+            }
+        }
+        const int win_valid = __shfl_sync(0xffffffffu, bval, 0);
+        int final_lane = __shfl_sync(0xffffffffu, bi, 0);
+        int final_id = __shfl_sync(0xffffffffu, bid, 0);
+        bool has_q = (win_valid != 0);
+        const uint32_t real_mask = __ballot_sync(0xffffffffu, l_real);
+        if (!win_valid) {
+            if (real_mask != 0u) {
+                final_lane = __ffs(static_cast<int>(real_mask)) - 1;
+                final_id = __shfl_sync(0xffffffffu, l_id, final_lane);
+                has_q = true;
+            } else {
+                final_lane = -1;
+                final_id = 0;
+                has_q = false;
+            }
+        }
+        const int safe_win_id = (has_q && final_id >= 0 && final_id < vocab) ? final_id : 0;
+        if (warp == 0) {
+            if (out_cand_q && lane < 16) {
+                out_cand_q[r * 16 + lane] = (has_q && lane == final_lane) ? 1.0f : 0.0f;
+            }
+            if (lane == 0) out_ids[r + 1] = safe_win_id;
+        }
+        pred_id = safe_win_id;
+    }
+}
+
+inline void launch_dflash_selector_chain15_q4k(
+    const uint8_t* pred_q4k,
+    const uint8_t* succ_q4k,
+    const DraftCand* cand,
+    const float* gate,
+    int32_t* out_ids,
+    float* out_cand_q,
+    const int32_t* d_anchor,
+    int rank, int vocab,
+    const uint8_t* cand_cnt,
+    cudaStream_t stream) {
+    pdl::launch(k_dflash_selector_chain15_q4k, dim3(1), dim3(512), 0, stream,
+                pred_q4k, succ_q4k, cand, gate, out_ids, out_cand_q, d_anchor, rank, vocab, cand_cnt);
 }
 
 // Double-buffered cp.async + Q_TILE=8 FlashAttention-2 prefill (FP16 KV).

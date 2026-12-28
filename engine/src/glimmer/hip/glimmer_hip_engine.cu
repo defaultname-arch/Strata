@@ -644,8 +644,10 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 
 // Pre-scan GGUF tensor byte counts so plan_glimmer_placement() gets exact per-layer sizes before GPU upload.
 void prescan_gguf_for_planner(const std::string& target_gguf, const std::string& draft_gguf,
-                              GlimmerPlacementRequest& req, bool& out_selector_bf16_ok) {
+                              GlimmerPlacementRequest& req, bool& out_selector_bf16_ok,
+                              bool& out_selector_q4k_ok) {
     out_selector_bf16_ok = false;
+    out_selector_q4k_ok = false;
     auto gm = GgufReader::open(target_gguf);
     const int n_layers = gm.get_i32("muse-glimmer.block_count", kGlimmerLayers);
     const int lim = std::min(n_layers, kGlimmerLayers);
@@ -685,6 +687,10 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
         const auto* tp = dm.find_tensor("selector_predecessor.weight");
         const auto* ts = dm.find_tensor("selector_successor.weight");
         out_selector_bf16_ok = (tp != nullptr && ts != nullptr);
+        out_selector_q4k_ok = (tp != nullptr && ts != nullptr &&
+                               tp->qtype == 12 && ts->qtype == 12 &&
+                               tp->dims.size() == 2 && ts->dims.size() == 2 &&
+                               (tp->dims[0] & 255u) == 0u && tp->dims[0] == ts->dims[0]);
         uint64_t sel_raw_b = 0;
         uint64_t sel_bf16_b = 0;
         for (const auto* t : {tp, ts}) {
@@ -1164,7 +1170,8 @@ struct GlimmerEngine::Impl {
         }
 
         bool selector_bf16_ok = false;
-        prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
+        bool selector_q4k_ok = false;
+        prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok, selector_q4k_ok);
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
 
         // 2. Resolve final runtime options (honoring explicit user overrides over Auto).
@@ -1191,11 +1198,15 @@ struct GlimmerEngine::Impl {
         } else {
             const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16) ? 256 : 64;
             kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
-            // On RDNA4 solo mode (<=128k ctx, >=12 GiB usable VRAM), chunk=512 halves FP8 weight-tile
-            // dequantization overhead (+32% prefill throughput, ~1,640 tok/s) for only ~75 MiB extra scratch.
+            // On RDNA4 solo mode (<=128k ctx, >=12 GiB usable VRAM), adapt prefill chunk to available VRAM:
+            // >=13 GiB usable -> chunk=1024 (~1,850+ tok/s 16k prefill), else chunk=512 (zero WDDM spill).
             if (preq.arch_override == GlimmerArchClass::Rdna4 && parallel_slots == 1 &&
                 max_ctx <= 131072 && kMaxChunk == 256 && plan.usable_vram_bytes[0] >= (12ull * kGiB)) {
-                kMaxChunk = 512;
+                int auto_ch = (plan.usable_vram_bytes[0] >= (13ull * kGiB)) ? 1024 : 512;
+                if (const char* ec = std::getenv("GLIMMER_AUTO_CHUNK"); ec && *ec) {
+                    auto_ch = std::clamp(std::atoi(ec), 64, 4096);
+                }
+                kMaxChunk = auto_ch;
             }
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
@@ -1224,13 +1235,25 @@ struct GlimmerEngine::Impl {
         use_nvfp4_prefill = false;
 
         // Host-RAM DFlash-2 selector & CPU FFN load options.
+        // On RDNA4 solo mode, native GPU Q4_K selector uses only ~55.5 MiB VRAM (vs 197.3 MiB BF16),
+        // eliminating CPU-GPU syncs and enabling full GPU Draft HIP Graph (-0.4 ms/round)!
+        const bool gpu_q4k_sel_on =
+            (std::getenv("GLIMMER_GPU_Q4K_SEL") == nullptr ||
+             std::atoi(std::getenv("GLIMMER_GPU_Q4K_SEL")) != 0);
         GlimmerLoadOptions load_opts{};
         if (opts.host_selector == 1) {
             load_opts.host_selector = selector_bf16_ok;
+            load_opts.keep_selector_q4k = false;
         } else if (opts.host_selector == 0) {
             load_opts.host_selector = false;
+            load_opts.keep_selector_q4k = selector_q4k_ok && gpu_q4k_sel_on;
+        } else if (plan.arch == GlimmerArchClass::Rdna4 && parallel_slots == 1 &&
+                   selector_q4k_ok && gpu_q4k_sel_on && plan.usable_vram_bytes[0] >= (12ull * kGiB)) {
+            load_opts.host_selector = false;
+            load_opts.keep_selector_q4k = true;
         } else {
             load_opts.host_selector = plan.selector_on_host && selector_bf16_ok;
+            load_opts.keep_selector_q4k = false;
         }
         if (opts.cpu_ffn_groups >= 0) {
             const int g = std::clamp(opts.cpu_ffn_groups, 0, kGlimmerFfnGroups);
@@ -1362,11 +1385,19 @@ struct GlimmerEngine::Impl {
                 dc.mask_id < 0 || dc.mask_id >= cfg.vocab_size) {
                 throw std::runtime_error("strata-glimmer invalid draft selector/mask parameters");
             }
-            const size_t min_sel_bytes = static_cast<size_t>(dc.selector_rank) *
-                                         static_cast<size_t>(cfg.vocab_size) * sizeof(uint16_t);
-            if (model.df_sel_pred.qtype != 30 || model.df_sel_succ.qtype != 30 ||
-                model.df_sel_pred.bytes < min_sel_bytes || model.df_sel_succ.bytes < min_sel_bytes) {
-                throw std::runtime_error("strata-glimmer requires BF16 (qtype=30) draft selector tables");
+            const size_t min_sel_bf16_bytes = static_cast<size_t>(dc.selector_rank) *
+                                              static_cast<size_t>(cfg.vocab_size) * sizeof(uint16_t);
+            const size_t min_sel_q4k_bytes = static_cast<size_t>(dc.selector_rank >> 8) * 144u *
+                                             static_cast<size_t>(cfg.vocab_size);
+            const bool sel_is_bf16 = (model.df_sel_pred.qtype == 30 && model.df_sel_succ.qtype == 30 &&
+                                      model.df_sel_pred.bytes >= min_sel_bf16_bytes &&
+                                      model.df_sel_succ.bytes >= min_sel_bf16_bytes);
+            const bool sel_is_q4k  = (!model.selector_on_host && (dc.selector_rank & 255) == 0 &&
+                                      model.df_sel_pred.qtype == 12 && model.df_sel_succ.qtype == 12 &&
+                                      model.df_sel_pred.bytes >= min_sel_q4k_bytes &&
+                                      model.df_sel_succ.bytes >= min_sel_q4k_bytes);
+            if (!sel_is_bf16 && !sel_is_q4k) {
+                throw std::runtime_error("strata-glimmer requires BF16 (qtype=30) or GPU Q4_K (qtype=12) draft selector tables");
             }
             if (model.selector_on_host) {
                 if (!model.h_sel_pred || !model.h_sel_succ) {
@@ -1588,7 +1619,7 @@ struct GlimmerEngine::Impl {
                 w.logits = w.alloc<float>(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size));
                 const size_t topk_elems = std::max<size_t>(
                     15u * 16u * 16u,
-                    static_cast<size_t>(max_arg_rows) * 32u);
+                    static_cast<size_t>(max_arg_rows) * 16u * 64u);
                 w.topk_part = w.alloc<kernels::DraftCand>(topk_elems);
             }
             if (is_tail) {
@@ -1936,8 +1967,17 @@ struct GlimmerEngine::Impl {
             int priority = 0;
         };
         std::vector<Cand> cands;
+        const bool repack_iq3_on =
+            (std::getenv("GLIMMER_REPACK_IQ3") != nullptr &&
+             std::atoi(std::getenv("GLIMMER_REPACK_IQ3")) != 0);
         auto consider = [&](GpuMatrix& m, const std::string& name, int cat_prio) {
             if (!m.d_ptr || !m.owns_mem || m.n_in <= 0 || m.n_out <= 0 || (m.n_in & 255) != 0) return;
+            // On RDNA4, native IQ3_XXS/IQ3_S kernels with LDS LUTs avoid the +24-39% VRAM bloat
+            // of RP_Q4 and prevent Windows WDDM system-RAM spill on 16 GiB GPUs.
+            if (!repack_iq3_on && ws[m.device].arch_class == GlimmerArchClass::Rdna4 &&
+                (m.qtype == 18 || m.qtype == 21)) {
+                return;
+            }
             const int dst_qt = glimmer_repack_target_qtype(m.qtype);
             if (dst_qt == 0) return;
             const size_t rb = glimmer_repack_row_bytes(dst_qt, m.n_in);
@@ -1985,9 +2025,9 @@ struct GlimmerEngine::Impl {
                 : std::max<size_t>(768ull << 20, total_b / 16u);
 #ifdef _WIN32
             if (!ws[d].is_uma) {
-                // In solo C1 mode (KV already statically allocated), 512 MiB WDDM headroom is safe and
-                // unlocks lossless zero-LUT IQ* repacking on 16 GiB cards (overridable via GLIMMER_REPACK_RESERVE_MIB).
-                size_t solo_res = 512ull << 20;
+                // Keep >=1024 MiB WDDM headroom in solo mode so Windows VidMm never silently spills
+                // repacked matrices to system RAM (overridable via GLIMMER_REPACK_RESERVE_MIB).
+                size_t solo_res = 1024ull << 20;
                 if (const char* er = std::getenv("GLIMMER_REPACK_RESERVE_MIB"); er && *er) {
                     solo_res = static_cast<size_t>(std::max(128, std::atoi(er))) << 20;
                 }
@@ -3599,10 +3639,23 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
         const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
         const uint64_t step_seed = rng();
+        static const bool split_top64_on =
+            (std::getenv("GLIMMER_SPLIT_TOP64") != nullptr &&
+             std::atoi(std::getenv("GLIMMER_SPLIT_TOP64")) != 0);
+        const kernels::DraftCand* pre_top64 = nullptr;
+        int top64_splits = 0;
+        if (split_top64_on && opts.top_k > 0 && opts.top_k <= 64 && opts.top_k < vocab && w.topk_part != nullptr) {
+            constexpr int kTop64Splits = 16;
+            kernels::k_extract_top64_s1<<<dim3(kTop64Splits, static_cast<unsigned>(count)), 256, 0, w.stream>>>(
+                w.logits, w.topk_part, vocab, opts.top_k, kTop64Splits);
+            pre_top64 = w.topk_part;
+            top64_splits = kTop64Splits;
+        }
         kernels::k_verify_leviathan<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
             w.logits, w.df_ids, w.df_cands, w.df_cand_q,
             w.argmax_ids, w.df_accept, vocab, inv_temp,
-            opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx);
+            opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx,
+            pre_top64, top64_splits);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
                                            static_cast<size_t>(count) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
@@ -3635,9 +3688,22 @@ struct GlimmerEngine::Impl {
                                                cudaMemcpyHostToDevice, w.stream));
             d_draft = w.df_ids;
         }
+        static const bool split_top64_on =
+            (std::getenv("GLIMMER_SPLIT_TOP64") != nullptr &&
+             std::atoi(std::getenv("GLIMMER_SPLIT_TOP64")) != 0);
+        const kernels::DraftCand* pre_top64 = nullptr;
+        int top64_splits = 0;
+        if (split_top64_on && opts.top_k > 0 && opts.top_k <= 64 && opts.top_k < vocab && w.topk_part != nullptr) {
+            constexpr int kTop64Splits = 16;
+            kernels::k_extract_top64_s1<<<dim3(kTop64Splits, static_cast<unsigned>(count)), 256, 0, w.stream>>>(
+                w.logits, w.topk_part, vocab, opts.top_k, kTop64Splits);
+            pre_top64 = w.topk_part;
+            top64_splits = kTop64Splits;
+        }
         kernels::k_verify_exp_race<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
             w.logits, d_draft, w.argmax_ids, h_draft_ids ? w.df_accept : nullptr,
-            vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p, ze_seed, abs_pos0);
+            vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p, ze_seed, abs_pos0,
+            pre_top64, top64_splits);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
                                            static_cast<size_t>(count) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
@@ -3883,11 +3949,19 @@ struct GlimmerEngine::Impl {
             15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
         project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
         if (gpu_sel_in_graph) {
-            kernels::launch_dflash_selector_chain15(
-                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
-                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
-                w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor,
-                dc.selector_rank, cfg.vocab_size, w.df_cand_cnt, w.stream);
+            if (model.df_sel_pred.qtype == 12 && model.df_sel_succ.qtype == 12) {
+                kernels::launch_dflash_selector_chain15_q4k(
+                    static_cast<const uint8_t*>(model.df_sel_pred.d_ptr),
+                    static_cast<const uint8_t*>(model.df_sel_succ.d_ptr),
+                    w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor,
+                    dc.selector_rank, cfg.vocab_size, w.df_cand_cnt, w.stream);
+            } else {
+                kernels::launch_dflash_selector_chain15(
+                    reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
+                    w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor,
+                    dc.selector_rank, cfg.vocab_size, w.df_cand_cnt, w.stream);
+            }
         }
     }
 

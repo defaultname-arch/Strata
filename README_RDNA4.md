@@ -22,15 +22,18 @@ Windows + **AMD Radeon RX 9070 XT 16GB (`gfx1201`, 640 GB/s GDDR6) + 32GB RAM** 
 
 ---
 
-## 2. 핵심 개조 내역 (5개 HIP 파일)
+## 2. 핵심 개조 내역 (HIP 엔진 + 빌드 스크립트)
 
 | 파일 | 주요 변경 사항 |
 |---|---|
-| `engine/src/glimmer/hip/glimmer_hip_wmma.cuh` | - RDNA 4 네이티브 FP8 E4M3 더블버퍼 `64x128` WMMA GEMM (`k_hip_wmma_dense_fp8_64x128`) 추가<br>- `BBYTES % 4 == 2` 비분기 32-bit 안전 로드 및 소프트웨어 파이프라인(`prefetch` / `eval` / `commit` 분리) 복구<br>- `IQ3_XXS` 4바이트 정렬 `lds_u32_a4` + `__builtin_amdgcn_alignbyte` 적용<br>- `s_dx` / `s_xs32`를 `__half` 128-bit LDS 로드로 전환 (`IQ3_S`/`Q3_K` LDS `16,384 B` → CU당 3→4 WG, `Q4_K` `387.5 → 411.7 GB/s`)<br>- 소형/중형 행렬 Split-K 튜닝(`N ≤ 4096` / `N ≤ 6656`, `GLIMMER_SK_4096` / `GLIMMER_SK_6656`) + `float4` 벡터화 리덕션(`k_hip_splitk_reduce_vec4`)<br>- `Q8_0`(`wkv`) 더블 버퍼 파이프라이닝, `IQ2_S` 4바이트 정렬 로드 최적화, FFN `SiLU→Q8_1` 퓨전(`dispatch_int8_silu_q8_1`) |
+| `engine/src/glimmer/hip/glimmer_hip_wmma.cuh` | - RDNA 4 네이티브 FP8 E4M3 더블버퍼 `64x128` WMMA GEMM (`k_hip_wmma_dense_fp8_64x128`) 추가<br>- `BBYTES % 4 == 2` 비분기 32-bit 안전 로드 및 소프트웨어 파이프라인(`prefetch` / `eval` / `commit` 분리) 복구<br>- `IQ3_XXS` 4바이트 정렬 `lds_u32_a4` + `__builtin_amdgcn_alignbyte`, `IQ3_S`/`Q2_K` 호이스팅<br>- **`MainLdsT` 특수화 + `IQ3`/`IQ2` LDS 상주 LUT** (`IQ3_XXS` 1KB LUT 4 WG/CU 유지, 단독 `-1.58 ms/r`)<br>- `s_dx` / `s_xs32`를 `__half` 128-bit LDS 로드로 전환 (`IQ3_S`/`Q3_K` LDS `16,384 B` → CU당 3→4 WG, `Q4_K` `387.5 → 411.7 GB/s`)<br>- 소형/중형 행렬 Split-K 튜닝(`N ≤ 4096` / `N ≤ 6656`, `GLIMMER_SK_4096` / `GLIMMER_SK_6656`) + `float4` 벡터화 리덕션(`k_hip_splitk_reduce_vec4`)<br>- `Q8_0`(`wkv`) 더블 버퍼 파이프라이닝, `IQ2_S` 4바이트 정렬 로드 최적화, FFN `SiLU→Q8_1` 퓨전(`dispatch_int8_silu_q8_1`) |
 | `engine/src/glimmer/hip/glimmer_hip_compat.hpp` | - `iq_sign_negate`의 4사이클 `v_mul_lo_u32`를 1사이클 `v_perm_b32` (`__builtin_amdgcn_perm`)로 교체 |
-| `engine/src/glimmer/hip/glimmer_hip_quant.cu` | - `gfx12`용 `hip_f32_to_fp8_e4m3fn`에 2명령 하드웨어 `v_cvt_pk_fp8_f32` (`__builtin_amdgcn_cvt_pk_fp8_f32`) 적용 |
-| `engine/src/glimmer/hip/glimmer_hip_flash_attn.cuh` | - DFlash-2 검증(`T=1..16`, GQA 16:1)용 Wave32 FP16 WMMA Split-KV FlashAttention-2 (`k_hip_flash_split_gqa16_wmma`) 추가<br>- DFlash-2 Draft(`M=16`, GQA 4:1)용 `k_hip_flash_split_gqa4_wmma` 추가 (`avg_draft 6.21 → 5.32~5.48 ms`)<br>- 128-bit `uint4` FP16 SWA / 하프블록 단위 Q4_1 벡터화 KV 로더 및 `exp2f` 고속 softmax 적용 |
-| `engine/src/glimmer/hip/glimmer_hip_engine.cu` | - RDNA 4에서 FP8 프리필 자동 활성화 (`fp8_pf=1`, `--prefill-fp8 0` 또는 `GLIMMER_BF16_PREFILL=1`로 비활성화 가능)<br>- RDNA 4 솔로 모드(`<=128k ctx`, 가용 VRAM `>=12 GiB`) 자동 `prefill-chunk=512` 적용 (`+33~35%` 프리필 가속)<br>- `run_solo_attention`에서 `T <= 16` Split-KV 경로 및 DFlash-2 Draft 어텐션을 새 WMMA FlashAttention으로 연결<br>- Target/Draft FFN `Up-Proj + SiLU + Q8_1` 퓨전 연결 (`GLIMMER_FUSED_FFN_Q8`)<br>- Windows 솔로 모드 `iq_repack` WDDM 예약치를 `2048 MiB → 512 MiB`로 완화 (`GLIMMER_REPACK_RESERVE_MIB`로 조절 가능) |
+| `engine/src/glimmer/hip/glimmer_hip_quant.cu` | - `gfx12`용 `hip_f32_to_fp8_e4m3fn` 및 **4-way 패킹 `hip_pack4_fp8_e4m3fn`** (`v_cvt_pk_fp8_f32` 2명령 + `uint32` 스토어)<br>- `Q3_K` 스케일 호이스팅, `IQ2`/`IQ3`/`Q2_K`/`IQ4_XS` FP8 역양자화 벡터화 |
+| `engine/src/glimmer/hip/glimmer_hip_flash_attn.cuh` | - DFlash-2 검증(`T=1..16`, GQA 16:1)용 Wave32 FP16 WMMA Split-KV FlashAttention-2 (`k_hip_flash_split_gqa16_wmma`) 추가<br>- DFlash-2 Draft(`M=16`, GQA 4:1)용 `k_hip_flash_split_gqa4_wmma` 추가<br>- 128-bit `uint4` FP16 SWA / 하프블록 단위 Q4_1 벡터화 KV 로더 및 `exp2f` 고속 softmax 적용 |
+| `engine/src/glimmer/hip/glimmer_hip_kernels.cuh` | - **네이티브 GPU `Q4_K` DFlash-2 체인 셀렉터** (`k_dflash_selector_chain15_q4k`, `55.5 MiB` vs BF16 `197.3 MiB`)<br>- 선택적 2단계 Split-Vocab Top-64 (`k_extract_top64_s1`, 기본 비활성화) |
+| `engine/src/glimmer/glimmer_model.hpp` | - DFlash-2 `Q4_K` 셀렉터 테이블을 CPU BF16 변환 없이 GPU에 직접 로드(`keep_selector_q4k`) |
+| `engine/src/glimmer/hip/glimmer_hip_engine.cu` | - RDNA 4 FP8 프리필 자동 활성화 (`fp8_pf=1`) + **가용 VRAM 기반 자동 `chunk=1024/512`**<br>- **Windows 솔로 `iq_repack` WDDM 스필 수정**: 예약치 `512 → 1024 MiB` 복구 및 RDNA 4 `IQ3_XXS`/`IQ3_S` 리팩 제외<br>- GPU `Q4_K` 셀렉터 자동 활성화, Target/Draft FFN 퓨전 및 Draft WMMA FlashAttention 연결 |
+| `build_gfx1201.ps1` | - `rocm-sdk path --root` 자동 인식, `HIP_PLATFORM=amd` 설정, ROCm Clang 22 `<cmath>` 호환을 위한 VS 2022(MSVC 14.4x) 우선 탐색 |
 
 ---
 
@@ -42,31 +45,29 @@ Windows + **AMD Radeon RX 9070 XT 16GB (`gfx1201`, 640 GB/s GDDR6) + 32GB RAM** 
 - **모델**: `Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_S.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (`--ctx 131072 --kv auto`, 오프로딩 없음)
 
 ### A. Strata 데스크톱 앱 실사용 체감 (128k 컨텍스트)
-| 항목 | 순정 (`0.1.93`) | Phase 3 (`gfx1201`) | Phase 4 (`chunk=512` + Split-K/Draft FA) |
-|---|---:|---:|---:|
-| **프리필 속도** | `568 tok/s` | `1,182 tok/s` (**2.08x**) | **CLI `1,650~1,669 tok/s` (~2.9x)** |
-| **디코드 응답 속도** | `36.6 tok/s` | `54.0 tok/s` (**1.48x**) | **라운드당 `-8~9%` (`Target 30.4~30.7 ms`, `Draft 5.3~5.5 ms`)** |
+| 항목 | 순정 (`0.1.93`) | Phase 3 (`gfx1201`) | Phase 4 | **Phase 5 (현재)** |
+|---|---:|---:|---:|---:|
+| **프리필 속도** | `568 tok/s` | `1,182 tok/s` (**2.08x**) | `1,534 tok/s` (16k 실사용) | **CLI `1,780~1,861 tok/s` (~3.21x @ 16k)** |
+| **디코드 응답 속도** | `36.6 tok/s` | `54.0 tok/s` (**1.48x**) | 채팅 `74.0 tok/s` (구조화 `304.6`) | **`Target 29.9~30.3 ms`, `Draft 4.96~5.15 ms`** |
 
 ### B. CLI 통제 A/B 벤치마크 — 16,384 토큰 롱 컨텍스트 (128k ctx)
-| 항목 | 순정 (`0.1.93`) | Phase 3 (`gfx1201`) | **Phase 4 (`gfx1201`)** | 누적 개선 폭 |
-|---|---:|---:|---:|---:|
-| **프리필 (16,384 tok)** | `28.50s` (`575 tok/s`) | `13.99s` (`1,171 tok/s`) | **`10.53s` (`1,556~1,569 tok/s`)** | **2.71~2.73x** |
-| **30B Target 1라운드 (`avg_target`)** | `58.27 ms` | `32.55 ms` | **`32.24 ms`** (2k: `30.39~30.70 ms`) | **1.81x (-26.03 ms)** |
-| **디코드 속도 (`tok/s`, `--temp 0.0`)** | `47.21 tok/s` (`--suffix 0`) | `72.03 tok/s` (`--suffix 0`) | **`85.72 tok/s`** (`suffix=1`) | — |
-| **전체 소요 시간 (`wall_s`)** | `31.19s` | `15.76s` | **`11.27s`** | **2.77x** |
-| **VRAM 점유** | `12.30 GiB` | `12.59 GiB` | `12.62 GiB` | `+0.32 GiB` |
+| 항목 | 순정 (`0.1.93`) | Phase 3 (`gfx1201`) | Phase 4 (`gfx1201`) | **Phase 5 (`gfx1201`)** | 누적 개선 폭 |
+|---|---:|---:|---:|---:|---:|
+| **프리필 (16,384 tok)** | `28.50s` (`575 tok/s`) | `13.99s` (`1,171 tok/s`) | `10.53s` (`1,556 tok/s`) | **`8.87~8.88s` (`1,845~1,847 tok/s`)** | **3.21x** |
+| **30B Target 1라운드 (`avg_target`)** | `58.27 ms` | `32.55 ms` | `32.24 ms` | **`30.09 ms`** (`temp=1.0`: `31.14 ms`) | **1.94x (-28.18 ms)** |
+| **디코드 속도 (`tok/s`, `--temp 0.0`)** | `47.21 tok/s` (`--suffix 0`) | `72.03 tok/s` (`--suffix 0`) | `85.72 tok/s` (`suffix=1`) | **`96.57 tok/s`** (`suffix=1`) | — |
+| **전체 소요 시간 (`wall_s`)** | `31.19s` | `15.76s` | `11.27s` | **`9.52s`** | **3.28x** |
+| **VRAM 점유** | `12.30 GiB` | `12.59 GiB` | `12.62 GiB` (`free=0.21 GiB`, 스필) | **`12.67 GiB` (`free=0.46 GiB`, 스필 0)** | — |
 
 ### C. CLI 통제 A/B 벤치마크 — 2,048 토큰 (`--temp 0.0`) & 커널 프로파일 (`--profile-ops`)
-| 항목 | 순정 (`0.1.93`) | Phase 3 (`gfx1201`) | **Phase 4 (`gfx1201`)** | 누적 개선 폭 |
-|---|---:|---:|---:|---:|
-| **프리필 (2,048 tok)** | `3.48s` (`588 tok/s`) | `1.65s` (`1,240 tok/s`) | **`1.24s` (`1,650~1,669 tok/s`)** | **2.81~2.84x** |
-| **30B Target 1라운드 (`avg_target`)** | `46.69 ms` | `32.23 ~ 32.93 ms` | **`30.39 ~ 30.70 ms`** | **1.52 ~ 1.54x** |
-| **DFlash-2 Draft (`avg_draft`, 순수)** | `7.0+ ms` | `6.21 ms` | **`5.32 ~ 5.48 ms`** | **-0.7~0.9 ms vs Phase 3** |
-| **`cat=attn` (52레이어 어텐션)** | `17.377 ms/r` | `2.879 ms/r` | `2.879 ms/r` | **6.04x** |
-| **`qt=18` (`IQ3_XXS`, 76행렬)** | `10.479 ms/r` (`225 GB/s`) | `6.791 ms/r` (`355 GB/s`) | `6.791 ms/r` (`355 GB/s`) | **1.54x** (단독 커널 `506~519 GB/s`) |
-| **`cat=ffn_gu` / `ffn_dn`** | `18.449 / 9.255 ms/r` | `13.919 / 7.724 ms/r` | `SiLU→Q8_1` 퓨전 적용 | `402 / 374 GB/s` + 56런치 제거 |
-| **계측 합계 (`total_accounted`)** | `55.433 ms/r` | `34.709 ms/r` | `34.709 ms/r` 미만 | **1.60x+ (-20.72 ms/r+)** |
-| **Greedy 정합성 (`BF16`)** | 기준 | 64/64 비트 일치 | **`chunk=256` vs `512` 32/32 비트 일치** | 출력 훼손 없음 |
+| 항목 | 순정 (`0.1.93`) | Phase 3 (`gfx1201`) | Phase 4 (`gfx1201`) | **Phase 5 (`gfx1201`)** | 누적 개선 폭 |
+|---|---:|---:|---:|---:|---:|
+| **프리필 (2,048 tok)** | `3.48s` (`588 tok/s`) | `1.65s` (`1,240 tok/s`) | `1.24s` (`1,650 tok/s`) | **`1.10~1.15s` (`1,780~1,861 tok/s`)** | **3.03~3.17x** |
+| **30B Target 1라운드 (`avg_target`)** | `46.69 ms` | `32.23 ~ 32.93 ms` | `30.39 ~ 30.70 ms` (스필 `33.10 ms`) | **`29.94 ~ 30.28 ms`** | **1.54 ~ 1.56x** |
+| **DFlash-2 Draft (`avg_draft`, 순수)** | `7.0+ ms` | `6.21 ms` | `5.32 ~ 5.48 ms` | **`4.96 ~ 5.15 ms`** (`16k: 5.02 ms`) | **-2.0 ms+** |
+| **`lm_head` (`IQ4_XS`) 실효 대역폭** | — | — | `574.7 GB/s` | **`586.8 GB/s` (640 GB/s의 91.7%)** | — |
+| **계측 합계 (`total_accounted`)** | `55.433 ms/r` | `34.709 ms/r` | `41.593 ms/r` (스필 `48.440 ms/r`) | **`37.371 ms/r`** | **-18.06 ms/r** |
+| **Greedy 정합성 (`BF16` & `temp=1.0`)** | 기준 | 64/64 비트 일치 | 32/32 비트 일치 | **`chunk=256` vs `1024` & `LUT=0` vs `31` 64/64 비트 일치** | 출력 훼손 없음 |
 
 ---
 
@@ -94,8 +95,11 @@ Strata의 순정 엔진 폴더(`%LOCALAPPDATA%\Strata\components\shapes\glimmer\
 
 ### 유용한 환경 변수 / 옵션
 - `GLIMMER_BF16_PREFILL=1` 또는 `--prefill-fp8 0`: FP8 프리필 대신 기존 BF16 프리필 사용
-- `--prefill-chunk 256`: 기본 자동 `512` 대신 `256` 프리필 청크 사용 (VRAM 절약)
-- `GLIMMER_REPACK_RESERVE_MIB=1024`: 다른 GPU 앱을 많이 띄울 때 WDDM 리팩 여유 VRAM을 더 보수적으로 확보 (기본 512 MiB)
+- `--prefill-chunk 512` / `GLIMMER_AUTO_CHUNK=512`: 자동 `1024/512` 프리필 청크 오버라이드
+- `GLIMMER_REPACK_RESERVE_MIB=1024`: Windows WDDM 리팩 여유 VRAM 예약치 (기본 `1024 MiB`, `GLIMMER_REPACK_IQ3=1`로 IQ3 리팩 강제 허용)
+- `GLIMMER_LDS_LUT_MASK=31`: `IQ3`/`IQ2` LDS 상주 LUT 비트마스크 (`1`: IQ3_XXS, `2`: IQ3_S, `4`: IQ2_XXS, `8`: IQ2_XS, `16`: IQ2_S)
+- `GLIMMER_GPU_Q4K_SEL=0`: 네이티브 GPU `Q4_K` DFlash-2 셀렉터 비활성화 (기존 Host BF16 폴백)
+- `GLIMMER_SPLIT_TOP64=1`: 2단계 Split-Vocab Top-64 검증 활성화 (기본 `0`, 1-pass가 더 빠름)
 - `GLIMMER_SK_4096` / `GLIMMER_SK_6656`: 소형/중형 행렬 Split-K 분할 수 조절 (기본 `2`)
 - `GLIMMER_FUSED_FFN_Q8=0`: FFN `Up-Proj + SiLU + Q8_1` 퓨전 비활성화
 - `GLIMMER_DRAFT_FA_WMMA=0` / `GLIMMER_DF_SPLITS`: DFlash-2 Draft WMMA FlashAttention 비활성화 / Split-KV 수 조절 (기본 `16`)

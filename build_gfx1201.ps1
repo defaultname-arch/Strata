@@ -13,6 +13,13 @@ function Find-RocmSdk {
     $candidates = @()
     if ($Hint) { $candidates += $Hint }
     if ($env:ROCM_PATH) { $candidates += $env:ROCM_PATH }
+    $rocmSdkCmd = Get-Command rocm-sdk -ErrorAction SilentlyContinue
+    if ($rocmSdkCmd) {
+        try {
+            $sdkRoot = & $rocmSdkCmd.Source path --root 2>$null
+            if ($LASTEXITCODE -eq 0 -and $sdkRoot) { $candidates += $sdkRoot.Trim() }
+        } catch {}
+    }
     try {
         $pyPath = & python -c "import pathlib, site; print('\n'.join(str(pathlib.Path(p)/'_rocm_sdk_devel') for p in site.getsitepackages()))" 2>$null
         if ($LASTEXITCODE -eq 0 -and $pyPath) {
@@ -35,18 +42,18 @@ function Find-RocmSdk {
     throw "ROCm SDK with clang++.exe not found. Pass -RocmPath <dir> or install the Python _rocm_sdk_devel package."
 }
 
-# 2. Locate MSVC toolchain + Ninja (via vswhere or standard Visual Studio 2022 paths)
+# 2. Locate MSVC toolchain + Ninja (prefer VS 2022 / MSVC 14.4x for ROCm Clang HIP <cmath> compatibility)
 function Find-VsInstall {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) {
-        $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
-        if ($LASTEXITCODE -eq 0 -and $found) { return $found.Trim() }
-    }
     foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
         foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise")) {
             $p = Join-Path $root "Microsoft Visual Studio\2022\$ed"
             if (Test-Path (Join-Path $p "VC\Tools\MSVC")) { return $p }
         }
+    }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        if ($LASTEXITCODE -eq 0 -and $found) { return $found.Trim() }
     }
     throw "Visual Studio 2022 C++ Build Tools (MSVC) not found."
 }
@@ -83,6 +90,7 @@ Write-Host "[build_gfx1201] BuildDir : $bld"
 
 $env:ROCM_PATH = $rocmFwd
 $env:HIP_PATH = $rocmFwd
+$env:HIP_PLATFORM = "amd"
 $env:INCLUDE = "$msvc\include;$kits\Include\$kitVer\ucrt;$kits\Include\$kitVer\um;$kits\Include\$kitVer\shared;$kits\Include\$kitVer\winrt;$kits\Include\$kitVer\cppwinrt"
 $env:LIB = "$msvc\lib\x64;$kits\Lib\$kitVer\ucrt\x64;$kits\Lib\$kitVer\um\x64"
 $env:PATH = "$rocm\bin;$rocm\lib\llvm\bin;$msvc\bin\Hostx64\x64;$kits\bin\$kitVer\x64;$ninjaDir;$env:PATH"
@@ -95,6 +103,7 @@ if (-not (Test-Path (Join-Path $bld "build.ninja"))) {
     & cmake -G Ninja -S $src -B $bld `
         -DCMAKE_BUILD_TYPE=Release `
         -DSTRATA_ENABLE_HIP=ON `
+        -DHIP_PLATFORM=amd `
         "-DCMAKE_HIP_ARCHITECTURES=$Arch" `
         -DSTRATA_BUILD_TESTS=OFF `
         "-DCMAKE_PREFIX_PATH=$rocmFwd" `

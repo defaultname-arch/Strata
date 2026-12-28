@@ -49,6 +49,12 @@ __device__ __forceinline__ uint32_t ld_g_u32_a2(const uint8_t* p) {
     return *reinterpret_cast<const u32_a2_t*>(p);
 }
 
+__device__ __forceinline__ uint32_t ld_g_u32_a2_nt(const uint8_t* p) {
+    // Keep L0/L1/L2 cached loads on RDNA4: non-multiple-of-128B superblocks (98B/110B/144B)
+    // share 128B cache lines across adjacent ch and ch+1; TH_LOAD_NT doubles GDDR6 traffic!
+    return *reinterpret_cast<const u32_a2_t*>(p);
+}
+
 __device__ __forceinline__ uint16_t ld_g_u16(const uint8_t* p) {
     return *reinterpret_cast<const uint16_t*>(p);
 }
@@ -316,12 +322,76 @@ template <> struct Quant256Traits<53> { static constexpr int kBlockBytes = 136; 
 // And on gfx11, 2 x uint2 loads also have 100% ZERO bank conflicts!
 static constexpr int kXqRowBytes = 264;
 
-template <int NT, bool HasBias, int XS32_R>
+template <int QT> struct LutTraits {
+    static constexpr int kElems = 0;
+    using ElemT = uint32_t;
+};
+template <> struct LutTraits<16> { static constexpr int kElems = 256;  using ElemT = uint64_t; }; // IQ2_XXS (2 KiB)
+template <> struct LutTraits<17> { static constexpr int kElems = 512;  using ElemT = uint64_t; }; // IQ2_XS  (4 KiB)
+template <> struct LutTraits<18> { static constexpr int kElems = 256;  using ElemT = uint32_t; }; // IQ3_XXS (1 KiB)
+template <> struct LutTraits<21> { static constexpr int kElems = 512;  using ElemT = uint32_t; }; // IQ3_S   (2 KiB)
+template <> struct LutTraits<22> { static constexpr int kElems = 1024; using ElemT = uint64_t; }; // IQ2_S   (8 KiB)
+
+template <int QT, int XQ_BUFS, int T_TILE, int NWAVES, int W_STRIDE, bool LDS_LUT,
+          int AuxKind = Quant256Traits<QT>::kNeedsXs32 ? 1 :
+                        (Quant256Traits<QT>::kNeedsXs16 ? 2 :
+                        ((LDS_LUT && LutTraits<QT>::kElems > 0) ? 3 : 0))>
+struct MainLdsT {
+    alignas(8) int8_t s_xq[XQ_BUFS][T_TILE][kXqRowBytes];
+    alignas(16) __half s_dx[XQ_BUFS][8][T_TILE];
+    alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
+};
+
+template <int QT, int XQ_BUFS, int T_TILE, int NWAVES, int W_STRIDE, bool LDS_LUT>
+struct MainLdsT<QT, XQ_BUFS, T_TILE, NWAVES, W_STRIDE, LDS_LUT, 1> {
+    alignas(8) int8_t s_xq[XQ_BUFS][T_TILE][kXqRowBytes];
+    alignas(16) __half s_dx[XQ_BUFS][8][T_TILE];
+    alignas(16) __half s_xs32[XQ_BUFS][8][T_TILE];
+    alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
+};
+
+template <int QT, int XQ_BUFS, int T_TILE, int NWAVES, int W_STRIDE, bool LDS_LUT>
+struct MainLdsT<QT, XQ_BUFS, T_TILE, NWAVES, W_STRIDE, LDS_LUT, 2> {
+    alignas(8) int8_t s_xq[XQ_BUFS][T_TILE][kXqRowBytes];
+    alignas(16) __half s_dx[XQ_BUFS][8][T_TILE];
+    alignas(4) float s_xs16[XQ_BUFS][16][T_TILE];
+    alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
+};
+
+template <int QT, int XQ_BUFS, int T_TILE, int NWAVES, int W_STRIDE, bool LDS_LUT>
+struct MainLdsT<QT, XQ_BUFS, T_TILE, NWAVES, W_STRIDE, LDS_LUT, 3> {
+    alignas(8) int8_t s_xq[XQ_BUFS][T_TILE][kXqRowBytes];
+    alignas(16) __half s_dx[XQ_BUFS][8][T_TILE];
+    alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
+    alignas(8) typename LutTraits<QT>::ElemT s_grid[LutTraits<QT>::kElems];
+};
+
+template <int QT, int THREADS>
+__device__ __forceinline__ void stage_lut_to_lds(typename LutTraits<QT>::ElemT* s_grid, int tid) {
+    if constexpr (QT == 18) {
+#pragma unroll
+        for (int i = tid; i < 256; i += THREADS) s_grid[i] = __ldg(&iq::c_iq3xxs_grid[i]);
+    } else if constexpr (QT == 21) {
+#pragma unroll
+        for (int i = tid; i < 512; i += THREADS) s_grid[i] = __ldg(&iq::c_iq3s_grid[i]);
+    } else if constexpr (QT == 16) {
+#pragma unroll
+        for (int i = tid; i < 256; i += THREADS) s_grid[i] = __ldg(&iq::c_iq2xxs_grid[i]);
+    } else if constexpr (QT == 17) {
+#pragma unroll
+        for (int i = tid; i < 512; i += THREADS) s_grid[i] = __ldg(&iq::c_iq2xs_grid[i]);
+    } else if constexpr (QT == 22) {
+#pragma unroll
+        for (int i = tid; i < 1024; i += THREADS) s_grid[i] = __ldg(&iq::c_iq2s_grid[i]);
+    }
+}
+
+template <int NT, bool HasBias>
 __device__ __forceinline__ void accum_sub32(
     f32x8_t (&acc)[NT],
     const int8_t (&s_xq)[NT * 16][kXqRowBytes],
     const __half (&s_dx)[8][NT * 16],
-    const __half (&s_xs32)[XS32_R][NT * 16],
+    const __half* s_xs32,
     int sb32, int l16, int hi,
     s8_frag_t bw0, s8_frag_t bw1,
     float scale, float bias) {
@@ -340,7 +410,7 @@ __device__ __forceinline__ void accum_sub32(
             __builtin_bit_cast(__half2, dxh4.z), __builtin_bit_cast(__half2, dxh4.w)
         };
         if constexpr (HasBias) {
-            const uint4 xsh4 = *reinterpret_cast<const uint4*>(&s_xs32[sb32][nt * 16 + (hi << 3)]);
+            const uint4 xsh4 = *reinterpret_cast<const uint4*>(s_xs32 + sb32 * (NT * 16) + nt * 16 + (hi << 3));
             const __half2 b2[4] = {
                 __builtin_bit_cast(__half2, xsh4.x), __builtin_bit_cast(__half2, xsh4.y),
                 __builtin_bit_cast(__half2, xsh4.z), __builtin_bit_cast(__half2, xsh4.w)
@@ -365,7 +435,7 @@ __device__ __forceinline__ void accum_sub32(
             const int tm = nt * 16 + wmma_d_row(i, hi);
             const float dx = __half2float(s_dx[sb32][tm]);
             if constexpr (HasBias) {
-                acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), fmaf(bias, __half2float(s_xs32[sb32][tm]), acc[nt][i]));
+                acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), fmaf(bias, __half2float(s_xs32[sb32 * (NT * 16) + tm]), acc[nt][i]));
             } else {
                 acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), acc[nt][i]);
             }
@@ -382,12 +452,12 @@ __device__ __forceinline__ void accum_sub32(
 }
 
 // Paired 2x16-elem accumulator (shares s_dx[sb32][tm] load across both 16-elem halves!).
-template <int NT, bool HasBias, int XS16_R>
+template <int NT, bool HasBias>
 __device__ __forceinline__ void accum_pair16(
     f32x8_t (&acc)[NT],
     const int8_t (&s_xq)[NT * 16][kXqRowBytes],
     const __half (&s_dx)[8][NT * 16],
-    const float (&s_xs16)[XS16_R][NT * 16],
+    const float* s_xs16,
     int sb32, int l16, int hi,
     s8_frag_t bw0, float sc0, float b0,
     s8_frag_t bw1, float sc1, float b1) {
@@ -413,8 +483,8 @@ __device__ __forceinline__ void accum_pair16(
             const float v0 = fmaf(sc0, static_cast<float>(d0[i0]), sc1 * static_cast<float>(d1[i0]));
             const float v1 = fmaf(sc0, static_cast<float>(d0[i1]), sc1 * static_cast<float>(d1[i1]));
             if constexpr (HasBias) {
-                const float bv0 = fmaf(b0, s_xs16[sb32 * 2 + 0][tm0], b1 * s_xs16[sb32 * 2 + 1][tm0]);
-                const float bv1 = fmaf(b0, s_xs16[sb32 * 2 + 0][tm1], b1 * s_xs16[sb32 * 2 + 1][tm1]);
+                const float bv0 = fmaf(b0, s_xs16[(sb32 * 2 + 0) * (NT * 16) + tm0], b1 * s_xs16[(sb32 * 2 + 1) * (NT * 16) + tm0]);
+                const float bv1 = fmaf(b0, s_xs16[(sb32 * 2 + 0) * (NT * 16) + tm1], b1 * s_xs16[(sb32 * 2 + 1) * (NT * 16) + tm1]);
                 acc[nt][i0] = fmaf(__low2float(h2[p]),  v0, acc[nt][i0] + bv0);
                 acc[nt][i1] = fmaf(__high2float(h2[p]), v1, acc[nt][i1] + bv1);
             } else {
@@ -429,7 +499,7 @@ __device__ __forceinline__ void accum_pair16(
             const float dx = __half2float(s_dx[sb32][tm]);
             const float v = fmaf(sc0, static_cast<float>(d0[i]), sc1 * static_cast<float>(d1[i]));
             if constexpr (HasBias) {
-                const float bv = fmaf(b0, s_xs16[sb32 * 2 + 0][tm], b1 * s_xs16[sb32 * 2 + 1][tm]);
+                const float bv = fmaf(b0, s_xs16[(sb32 * 2 + 0) * (NT * 16) + tm], b1 * s_xs16[(sb32 * 2 + 1) * (NT * 16) + tm]);
                 acc[nt][i] = fmaf(dx, v, acc[nt][i] + bv);
             } else {
                 acc[nt][i] = fmaf(dx, v, acc[nt][i]);
@@ -446,12 +516,12 @@ __device__ __forceinline__ void accum_pair16(
     }
 }
 
-template <int NT, bool HasBias, int XS16_R>
+template <int NT, bool HasBias>
 __device__ __forceinline__ void accum_sub16(
     f32x8_t (&acc)[NT],
     const int8_t (&s_xq)[NT * 16][kXqRowBytes],
     const __half (&s_dx)[8][NT * 16],
-    const float (&s_xs16)[XS16_R][NT * 16],
+    const float* s_xs16,
     int sb16, int l16, int hi,
     s8_frag_t bw,
     float scale, float bias) {
@@ -467,7 +537,7 @@ __device__ __forceinline__ void accum_sub16(
             const int tm = nt * 16 + wmma_d_row(i, hi);
             const float dx = __half2float(s_dx[sb32][tm]);
             if constexpr (HasBias) {
-                acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), fmaf(bias, s_xs16[sb16][tm], acc[nt][i]));
+                acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), fmaf(bias, s_xs16[sb16 * (NT * 16) + tm], acc[nt][i]));
             } else {
                 acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), acc[nt][i]);
             }
@@ -500,7 +570,7 @@ __device__ __forceinline__ void prefetch_wave_weights(
         const size_t off = blk_off + static_cast<size_t>(fp * 64 + w_col * 4);
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
-            buf.v[p][fp] = ld_g_u32_a2(w_ptrs[p] + off);
+            buf.v[p][fp] = ld_g_u32_a2_nt(w_ptrs[p] + off);
         }
     }
     if constexpr (REM_WORDS > 0) {
@@ -512,7 +582,7 @@ __device__ __forceinline__ void prefetch_wave_weights(
             const size_t off = blk_off + static_cast<size_t>(safe_off);
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
-                buf.v[p][FULL_PASSES] = ld_g_u32_a2(w_ptrs[p] + off);
+                buf.v[p][FULL_PASSES] = ld_g_u32_a2_nt(w_ptrs[p] + off);
             }
         }
     }
@@ -555,14 +625,15 @@ __device__ __forceinline__ void stage_wave_weights_ptrs(
     commit_wave_weights<BBYTES, W_STRIDE>(s_w, buf, lane);
 }
 
-template <int QT, int NT, int XS32_R, int XS16_R>
+template <int QT, int NT, bool LDS_LUT = false>
 __device__ __forceinline__ void eval_sb256_lds(
     const uint8_t* __restrict__ blk,
     f32x8_t (&acc)[NT],
     const int8_t (&s_xq)[NT * 16][kXqRowBytes],
     const __half (&s_dx)[8][NT * 16],
-    const __half (&s_xs32)[XS32_R][NT * 16],
-    const float (&s_xs16)[XS16_R][NT * 16],
+    const __half* s_xs32,
+    const float* s_xs16,
+    const typename LutTraits<QT>::ElemT* s_grid,
     int l16, int hi) {
 
     if constexpr (QT == 12) {
@@ -681,10 +752,13 @@ __device__ __forceinline__ void eval_sb256_lds(
 #endif
         }
     } else if constexpr (QT == 10) {
-        // Q2_K (84 B): 4-byte aligned in LDS! Uses accum_pair16 (1x s_dx load per 32 elems!).
+        // Q2_K (84 B): 4-byte aligned in LDS! Hoisted sc[0..15] + accum_pair16 (1x s_dx load per 32 elems!).
         const float d     = lds_f16(blk + 80);
         const float ndmin = -lds_f16(blk + 82);
-        const uint8_t* sc = blk;
+        const uint32_t scw[4] = {
+            lds_u32_a4(blk + 0), lds_u32_a4(blk + 4),
+            lds_u32_a4(blk + 8), lds_u32_a4(blk + 12)
+        };
         const uint8_t* qs = blk + 16;
 #pragma nounroll
         for (int half = 0; half < 2; ++half) {
@@ -701,8 +775,9 @@ __device__ __forceinline__ void eval_sb256_lds(
             for (int k = 0; k < 4; ++k) {
                 const int sh = k * 2;
                 const int sb32 = half * 4 + k;
-                const uint8_t s0 = sc[sb32 * 2 + 0];
-                const uint8_t s1 = sc[sb32 * 2 + 1];
+                const uint32_t sp = (scw[sb32 >> 1] >> ((sb32 & 1) * 16)) & 0xFFFFu;
+                const uint32_t s0 = sp & 0xFFu;
+                const uint32_t s1 = sp >> 8;
 #if GLIMMER_HIP_IS_GFX12
                 accum_pair16<NT, true>(acc, s_xq, s_dx, s_xs16, sb32, l16, hi,
                     WmmaS8::pack2(static_cast<int>((q00 >> sh) & 0x03030303u), static_cast<int>((q01 >> sh) & 0x03030303u)),
@@ -855,10 +930,14 @@ __device__ __forceinline__ void eval_sb256_lds(
 #endif
         }
     } else if constexpr (QT == 18) {
-        // IQ3_XXS (98 B): 4-byte-aligned ss reads (zero unaligned ds_load_b32 replay!) + L0-cached __ldg grid!
+        // IQ3_XXS (98 B): 4-byte-aligned ss reads + optional 1 KiB LDS-resident LUT (4 WGs/CU, zero L0 V$ stalls!).
         const float d = lds_f16(blk);
         const uint8_t* qs = blk + 2;
         uint32_t ss_prev = lds_u32_a4(blk + 64);
+        auto lut3xxs = [&](uint32_t idx) __attribute__((always_inline)) -> uint32_t {
+            if constexpr (LDS_LUT) return s_grid[idx];
+            else return __ldg(&iq::c_iq3xxs_grid[idx]);
+        };
 #pragma nounroll
         for (int ib = 0; ib < 8; ++ib) {
             const uint8_t* qb = qs + ib * 8;
@@ -872,10 +951,10 @@ __device__ __forceinline__ void eval_sb256_lds(
             const float dl = d * (0.25f + 0.5f * static_cast<float>(aux >> 28));
             const uint8_t s0 = ksigns_iq2xs_dev((aux >> (7 * l0)) & 127u);
             const uint8_t s1 = ksigns_iq2xs_dev((aux >> (7 * l1)) & 127u);
-            const int w00 = hip_dev::iq_sign_negate(__ldg(&iq::c_iq3xxs_grid[p0 & 0xFFu]), static_cast<uint32_t>(s0) & 0xFu);
-            const int w01 = hip_dev::iq_sign_negate(__ldg(&iq::c_iq3xxs_grid[p0 >> 8]),    static_cast<uint32_t>(s0 >> 4) & 0xFu);
-            const int w10 = hip_dev::iq_sign_negate(__ldg(&iq::c_iq3xxs_grid[p1 & 0xFFu]), static_cast<uint32_t>(s1) & 0xFu);
-            const int w11 = hip_dev::iq_sign_negate(__ldg(&iq::c_iq3xxs_grid[p1 >> 8]),    static_cast<uint32_t>(s1 >> 4) & 0xFu);
+            const int w00 = hip_dev::iq_sign_negate(lut3xxs(p0 & 0xFFu), static_cast<uint32_t>(s0) & 0xFu);
+            const int w01 = hip_dev::iq_sign_negate(lut3xxs(p0 >> 8),    static_cast<uint32_t>(s0 >> 4) & 0xFu);
+            const int w10 = hip_dev::iq_sign_negate(lut3xxs(p1 & 0xFFu), static_cast<uint32_t>(s1) & 0xFu);
+            const int w11 = hip_dev::iq_sign_negate(lut3xxs(p1 >> 8),    static_cast<uint32_t>(s1 >> 4) & 0xFu);
             accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
                                    WmmaS8::pack2(w00, w01), WmmaS8::pack2(w10, w11), dl, 0.0f);
 #else
@@ -887,8 +966,8 @@ __device__ __forceinline__ void eval_sb256_lds(
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint8_t sgn = ksigns_iq2xs_dev((aux >> (7 * l)) & 127u);
-                w[2 * l + 0] = hip_dev::iq_sign_negate(__ldg(&iq::c_iq3xxs_grid[qb[2 * l + 0]]), static_cast<uint32_t>(sgn) & 0xFu);
-                w[2 * l + 1] = hip_dev::iq_sign_negate(__ldg(&iq::c_iq3xxs_grid[qb[2 * l + 1]]), static_cast<uint32_t>(sgn >> 4) & 0xFu);
+                w[2 * l + 0] = hip_dev::iq_sign_negate(lut3xxs(qb[2 * l + 0]), static_cast<uint32_t>(sgn) & 0xFu);
+                w[2 * l + 1] = hip_dev::iq_sign_negate(lut3xxs(qb[2 * l + 1]), static_cast<uint32_t>(sgn >> 4) & 0xFu);
             }
             accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
                                    WmmaS8::pack(w[0], w[1], w[2], w[3], hi),
@@ -896,52 +975,75 @@ __device__ __forceinline__ void eval_sb256_lds(
 #endif
         }
     } else if constexpr (QT == 21) {
-        // IQ3_S (110 B): 4-byte-aligned scw read + L0-cached __ldg grid + pure FP32 accum_sub32!
+        // IQ3_S (110 B): hoisted 4B-aligned qh + scw + optional 2 KiB LDS-resident LUT!
         const float d = lds_f16(blk);
         const uint8_t* qs  = blk + 2;
-        const uint8_t* qh  = blk + 66;
         const uint8_t* sgn = blk + 74;
         const uint32_t scw = (lds_u32_a4(blk + 104) >> 16) | (lds_u32_a4(blk + 108) << 16);
+        auto lut3s = [&](uint32_t idx) __attribute__((always_inline)) -> uint32_t {
+            if constexpr (LDS_LUT) return s_grid[idx];
+            else return __ldg(&iq::c_iq3s_grid[idx]);
+        };
+#if GLIMMER_HIP_IS_GFX12
+        const uint32_t w16 = lds_u32_a4(blk + 64);
+        const uint32_t w17 = lds_u32_a4(blk + 68);
+        const uint32_t w18 = lds_u32_a4(blk + 72);
+        const uint32_t qh0 = __builtin_amdgcn_alignbyte(w17, w16, 2);
+        const uint32_t qh1 = __builtin_amdgcn_alignbyte(w18, w17, 2);
+#pragma nounroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const float dl = d * static_cast<float>(1 + 2 * static_cast<int>((scw >> (4 * ib)) & 0x0Fu));
+            const uint32_t hb = (((ib < 4) ? qh0 : qh1) >> (8 * (ib & 3))) & 0xFFu;
+            const uint8_t* qb = qs + ib * 8;
+            const uint8_t* sb = sgn + ib * 4;
+            const int l0 = hi, l1 = hi + 2;
+            const uint16_t p0 = lds_u16(qb + 2 * l0);
+            const uint16_t p1 = lds_u16(qb + 2 * l1);
+            const uint32_t i00 = (p0 & 0xFFu) | (((hb >> (2 * l0 + 0)) & 1u) << 8);
+            const uint32_t i01 = (p0 >> 8)    | (((hb >> (2 * l0 + 1)) & 1u) << 8);
+            const uint32_t i10 = (p1 & 0xFFu) | (((hb >> (2 * l1 + 0)) & 1u) << 8);
+            const uint32_t i11 = (p1 >> 8)    | (((hb >> (2 * l1 + 1)) & 1u) << 8);
+            const uint16_t s01 = lds_u16(sb + 0);
+            const uint16_t s23 = lds_u16(sb + 2);
+            const uint32_t s0 = hi ? (s01 >> 8) : (s01 & 0xFFu);
+            const uint32_t s1 = hi ? (s23 >> 8) : (s23 & 0xFFu);
+            accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
+                WmmaS8::pack2(hip_dev::iq_sign_negate(lut3s(i00), s0 & 0xFu),
+                              hip_dev::iq_sign_negate(lut3s(i01), (s0 >> 4) & 0xFu)),
+                WmmaS8::pack2(hip_dev::iq_sign_negate(lut3s(i10), s1 & 0xFu),
+                              hip_dev::iq_sign_negate(lut3s(i11), (s1 >> 4) & 0xFu)),
+                dl, 0.0f);
+        }
+#else
+        const uint8_t* qh = blk + 66;
 #pragma nounroll
         for (int ib = 0; ib < 8; ++ib) {
             const float dl = d * static_cast<float>(1 + 2 * static_cast<int>((scw >> (4 * ib)) & 0x0Fu));
             const uint8_t hb = qh[ib];
             const uint8_t* qb = qs + ib * 8;
             const uint8_t* sb = sgn + ib * 4;
-#if GLIMMER_HIP_IS_GFX12
-            const int l0 = hi, l1 = hi + 2;
-            const uint16_t p0 = lds_u16(qb + 2 * l0);
-            const uint16_t p1 = lds_u16(qb + 2 * l1);
-            const uint32_t i00 = (p0 & 0xFFu) | (((static_cast<uint32_t>(hb) >> (2 * l0 + 0)) & 1u) << 8);
-            const uint32_t i01 = (p0 >> 8)    | (((static_cast<uint32_t>(hb) >> (2 * l0 + 1)) & 1u) << 8);
-            const uint32_t i10 = (p1 & 0xFFu) | (((static_cast<uint32_t>(hb) >> (2 * l1 + 0)) & 1u) << 8);
-            const uint32_t i11 = (p1 >> 8)    | (((static_cast<uint32_t>(hb) >> (2 * l1 + 1)) & 1u) << 8);
-            const uint8_t s0 = sb[l0], s1 = sb[l1];
-            accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
-                WmmaS8::pack2(hip_dev::iq_sign_negate(__ldg(&iq::c_iq3s_grid[i00]), static_cast<uint32_t>(s0) & 0xFu),
-                              hip_dev::iq_sign_negate(__ldg(&iq::c_iq3s_grid[i01]), static_cast<uint32_t>(s0 >> 4) & 0xFu)),
-                WmmaS8::pack2(hip_dev::iq_sign_negate(__ldg(&iq::c_iq3s_grid[i10]), static_cast<uint32_t>(s1) & 0xFu),
-                              hip_dev::iq_sign_negate(__ldg(&iq::c_iq3s_grid[i11]), static_cast<uint32_t>(s1 >> 4) & 0xFu)),
-                dl, 0.0f);
-#else
             int w[8];
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t i0 = static_cast<uint32_t>(qb[2 * l + 0]) | (((static_cast<uint32_t>(hb) >> (2 * l + 0)) & 1u) << 8);
                 const uint32_t i1 = static_cast<uint32_t>(qb[2 * l + 1]) | (((static_cast<uint32_t>(hb) >> (2 * l + 1)) & 1u) << 8);
                 const uint8_t s = sb[l];
-                w[2 * l + 0] = hip_dev::iq_sign_negate(__ldg(&iq::c_iq3s_grid[i0]), static_cast<uint32_t>(s) & 0xFu);
-                w[2 * l + 1] = hip_dev::iq_sign_negate(__ldg(&iq::c_iq3s_grid[i1]), static_cast<uint32_t>(s >> 4) & 0xFu);
+                w[2 * l + 0] = hip_dev::iq_sign_negate(lut3s(i0), static_cast<uint32_t>(s) & 0xFu);
+                w[2 * l + 1] = hip_dev::iq_sign_negate(lut3s(i1), static_cast<uint32_t>(s >> 4) & 0xFu);
             }
             accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
                                    WmmaS8::pack(w[0], w[1], w[2], w[3], hi),
                                    WmmaS8::pack(w[4], w[5], w[6], w[7], hi), dl, 0.0f);
-#endif
         }
+#endif
     } else if constexpr (QT == 16) {
-        // IQ2_XXS (66 B): L0-cached __ldg grid + pure FP32 accum_sub32!
+        // IQ2_XXS (66 B): optional 2 KiB LDS-resident LUT (4 WGs/CU!) + pure FP32 accum_sub32!
         const float d = lds_f16(blk);
         const uint8_t* qs = blk + 2;
+        auto lut2xxs = [&](uint32_t idx) __attribute__((always_inline)) -> uint64_t {
+            if constexpr (LDS_LUT) return s_grid[idx];
+            else return __ldg(&iq::c_iq2xxs_grid[idx]);
+        };
 #pragma nounroll
         for (int ib = 0; ib < 8; ++ib) {
             const uint8_t* gidx = qs + ib * 8;
@@ -950,15 +1052,15 @@ __device__ __forceinline__ void eval_sb256_lds(
 #if GLIMMER_HIP_IS_GFX12
             const int l0 = hi, l1 = hi + 2;
             int w00, w01, w10, w11;
-            iq_grid64_signed(__ldg(&iq::c_iq2xxs_grid[gidx[l0]]), ksigns_iq2xs_dev((aux >> (7 * l0)) & 127u), w00, w01);
-            iq_grid64_signed(__ldg(&iq::c_iq2xxs_grid[gidx[l1]]), ksigns_iq2xs_dev((aux >> (7 * l1)) & 127u), w10, w11);
+            iq_grid64_signed(lut2xxs(gidx[l0]), ksigns_iq2xs_dev((aux >> (7 * l0)) & 127u), w00, w01);
+            iq_grid64_signed(lut2xxs(gidx[l1]), ksigns_iq2xs_dev((aux >> (7 * l1)) & 127u), w10, w11);
             accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
                                    WmmaS8::pack2(w00, w01), WmmaS8::pack2(w10, w11), dl, 0.0f);
 #else
             int w[8];
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                iq_grid64_signed(__ldg(&iq::c_iq2xxs_grid[gidx[l]]), ksigns_iq2xs_dev((aux >> (7 * l)) & 127u),
+                iq_grid64_signed(lut2xxs(gidx[l]), ksigns_iq2xs_dev((aux >> (7 * l)) & 127u),
                                  w[2 * l + 0], w[2 * l + 1]);
             }
             accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
@@ -967,10 +1069,14 @@ __device__ __forceinline__ void eval_sb256_lds(
 #endif
         }
     } else if constexpr (QT == 17) {
-        // IQ2_XS (74 B): L0-cached __ldg grid + pure FP32 accum_pair16!
+        // IQ2_XS (74 B): optional 4 KiB LDS-resident LUT + pure FP32 accum_pair16!
         const float d = lds_f16(blk);
         const uint8_t* qs = blk + 2;
         const uint8_t* sc = blk + 66;
+        auto lut2xs = [&](uint32_t idx) __attribute__((always_inline)) -> uint64_t {
+            if constexpr (LDS_LUT) return s_grid[idx];
+            else return __ldg(&iq::c_iq2xs_grid[idx]);
+        };
 #pragma nounroll
         for (int ib = 0; ib < 8; ++ib) {
             const uint8_t scb = sc[ib];
@@ -981,8 +1087,8 @@ __device__ __forceinline__ void eval_sb256_lds(
             const uint16_t qw0 = lds_u16(qs + (ib * 4 + l0) * 2);
             const uint16_t qw1 = lds_u16(qs + (ib * 4 + l1) * 2);
             int w00, w01, w10, w11;
-            iq_grid64_signed(__ldg(&iq::c_iq2xs_grid[qw0 & 511u]), ksigns_iq2xs_dev(qw0 >> 9), w00, w01);
-            iq_grid64_signed(__ldg(&iq::c_iq2xs_grid[qw1 & 511u]), ksigns_iq2xs_dev(qw1 >> 9), w10, w11);
+            iq_grid64_signed(lut2xs(qw0 & 511u), ksigns_iq2xs_dev(qw0 >> 9), w00, w01);
+            iq_grid64_signed(lut2xs(qw1 & 511u), ksigns_iq2xs_dev(qw1 >> 9), w10, w11);
             accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
                                     WmmaS8::pack2(w00, w01), dl0, 0.0f, WmmaS8::pack2(w10, w11), dl1, 0.0f);
 #else
@@ -990,7 +1096,7 @@ __device__ __forceinline__ void eval_sb256_lds(
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint16_t qw = lds_u16(qs + (ib * 4 + l) * 2);
-                iq_grid64_signed(__ldg(&iq::c_iq2xs_grid[qw & 511u]), ksigns_iq2xs_dev(qw >> 9),
+                iq_grid64_signed(lut2xs(qw & 511u), ksigns_iq2xs_dev(qw >> 9),
                                  w[2 * l + 0], w[2 * l + 1]);
             }
             accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
@@ -999,10 +1105,14 @@ __device__ __forceinline__ void eval_sb256_lds(
 #endif
         }
     } else if constexpr (QT == 22) {
-        // IQ2_S (82 B): hoist qh(8B) + sc(8B) via 4B-aligned loads before loop + packed 16-bit qs/sgn reads!
+        // IQ2_S (82 B): hoist qh(8B) + sc(8B) via 4B-aligned loads + optional 8 KiB LDS-resident LUT!
         const float d = lds_f16(blk);
         const uint8_t* qs  = blk + 2;
         const uint8_t* sgn = blk + 34;
+        auto lut2s = [&](uint32_t idx) __attribute__((always_inline)) -> uint64_t {
+            if constexpr (LDS_LUT) return s_grid[idx];
+            else return __ldg(&iq::c_iq2s_grid[idx]);
+        };
 #if GLIMMER_HIP_IS_GFX12
         const uint32_t w16 = lds_u32_a4(blk + 64);
         const uint32_t w17 = lds_u32_a4(blk + 68);
@@ -1031,8 +1141,8 @@ __device__ __forceinline__ void eval_sb256_lds(
             const uint32_t i0 = qb0 | (((hb >> (2 * l0)) & 3u) << 8);
             const uint32_t i1 = qb1 | (((hb >> (2 * l1)) & 3u) << 8);
             int w00, w01, w10, w11;
-            iq_grid64_signed(__ldg(&iq::c_iq2s_grid[i0]), sb0, w00, w01);
-            iq_grid64_signed(__ldg(&iq::c_iq2s_grid[i1]), sb1, w10, w11);
+            iq_grid64_signed(lut2s(i0), sb0, w00, w01);
+            iq_grid64_signed(lut2s(i1), sb1, w10, w11);
             accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
                                     WmmaS8::pack2(w00, w01), dl0, 0.0f, WmmaS8::pack2(w10, w11), dl1, 0.0f);
         }
@@ -1049,7 +1159,7 @@ __device__ __forceinline__ void eval_sb256_lds(
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t idx = static_cast<uint32_t>(qs[ib * 4 + l]) | (((static_cast<uint32_t>(hb) >> (2 * l)) & 3u) << 8);
-                iq_grid64_signed(__ldg(&iq::c_iq2s_grid[idx]), sgn[ib * 4 + l], w[2 * l + 0], w[2 * l + 1]);
+                iq_grid64_signed(lut2s(idx), sgn[ib * 4 + l], w[2 * l + 0], w[2 * l + 1]);
             }
             accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
                                     WmmaS8::pack(w[0], w[1], w[2], w[3], hi), dl0, 0.0f,
@@ -1273,7 +1383,7 @@ __device__ __forceinline__ void eval_sb256_lds(
     }
 }
 
-template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul, bool FusedSiLUQ81 = false>
+template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul, bool FusedSiLUQ81 = false, bool LDS_LUT = false>
 __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
     const uint8_t* __restrict__ weights,
     const Q81Block* __restrict__ xq,
@@ -1316,32 +1426,26 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
         w_ptrs[p] = weights + static_cast<size_t>(g_row) * rbytes;
     }
 
-    constexpr int XS32_R = Quant256Traits<QT>::kNeedsXs32 ? 8 : 1;
-    constexpr int XS16_R = Quant256Traits<QT>::kNeedsXs16 ? 16 : 1;
     constexpr int XQ_BUFS = (NT == 1 && NWAVES > 1) ? 2 : 1;
-    struct MainLds {
-        alignas(8) int8_t s_xq[XQ_BUFS][T_TILE][kXqRowBytes];
-        alignas(16) __half s_dx[XQ_BUFS][8][T_TILE];
-        alignas(16) __half s_xs32[XQ_BUFS][XS32_R][T_TILE];
-        float s_xs16[XQ_BUFS][XS16_R][T_TILE];
-        alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
-    };
+    constexpr bool USE_LDS_LUT = LDS_LUT && (LutTraits<QT>::kElems > 0);
+    using MainLds = MainLdsT<QT, XQ_BUFS, T_TILE, NWAVES, W_STRIDE, USE_LDS_LUT>;
     union SharedBuf {
         MainLds m;
         float s_out[16][65];  // Reuses MainLds (4,160 B << MainLds) -> ZERO extra LDS for FusedSiLUQ81!
     };
     __shared__ SharedBuf smem;
-    auto& s_xq   = smem.m.s_xq;
-    auto& s_dx   = smem.m.s_dx;
-    auto& s_xs32 = smem.m.s_xs32;
-    auto& s_xs16 = smem.m.s_xs16;
-    auto& s_w    = smem.m.s_w;
+    auto& s_xq = smem.m.s_xq;
+    auto& s_dx = smem.m.s_dx;
+    auto& s_w  = smem.m.s_w;
 
     f32x8_t acc[NT];
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) acc[nt] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
 
     constexpr int THREADS = NWAVES * 32;
+    if constexpr (USE_LDS_LUT) {
+        stage_lut_to_lds<QT, THREADS>(smem.m.s_grid, tid);
+    }
 
     constexpr int XQ_ITERS = (T_TILE * 8) / THREADS;  // 1 for NT=1 NW=4, 2 for NT=2 NW=4!
     auto stage_xq = [&](int ch_idx, int buf_idx) {
@@ -1356,7 +1460,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
             const __half2 ds = __ldg(&blk.ds);
             s_dx[buf_idx][b][tk] = tk_ok ? __low2half(ds) : __float2half(0.0f);
             if constexpr (Quant256Traits<QT>::kNeedsXs32) {
-                s_xs32[buf_idx][b][tk] = tk_ok ? __high2half(ds) : __float2half(0.0f);
+                smem.m.s_xs32[buf_idx][b][tk] = tk_ok ? __high2half(ds) : __float2half(0.0f);
             }
             const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
             const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
@@ -1376,10 +1480,22 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
                 q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x5), q1);
                 q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x6), q1);
                 q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x7), q1);
-                s_xs16[buf_idx][2 * b + 0][tk] = dx * static_cast<float>(q0);
-                s_xs16[buf_idx][2 * b + 1][tk] = dx * static_cast<float>(q1);
+                smem.m.s_xs16[buf_idx][2 * b + 0][tk] = dx * static_cast<float>(q0);
+                smem.m.s_xs16[buf_idx][2 * b + 1][tk] = dx * static_cast<float>(q1);
             }
         }
+    };
+
+    auto eval_buf = [&](int buf_idx) __attribute__((always_inline)) {
+        const __half* xs32_p = nullptr;
+        const float* xs16_p = nullptr;
+        const typename LutTraits<QT>::ElemT* grid_p = nullptr;
+        if constexpr (Quant256Traits<QT>::kNeedsXs32) xs32_p = &smem.m.s_xs32[buf_idx][0][0];
+        if constexpr (Quant256Traits<QT>::kNeedsXs16) xs16_p = &smem.m.s_xs16[buf_idx][0][0];
+        if constexpr (USE_LDS_LUT) grid_p = smem.m.s_grid;
+        eval_sb256_lds<QT, NT, USE_LDS_LUT>(
+            reinterpret_cast<const uint8_t*>(s_w[wave][l16]),
+            acc, s_xq[buf_idx], s_dx[buf_idx], xs32_p, xs16_p, grid_p, l16, hi);
     };
 
     if (ch_start < ch_end) {
@@ -1387,7 +1503,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
         prefetch_wave_weights<BBYTES>(wbuf, w_ptrs, static_cast<size_t>(ch_start) * static_cast<size_t>(BBYTES), lane);
         stage_xq(ch_start, 0);
         commit_wave_weights<BBYTES, W_STRIDE>(s_w[wave], wbuf, lane);
-        if constexpr (NWAVES > 1) hip_dev::lds_barrier();
+        if constexpr (NWAVES > 1 || USE_LDS_LUT) hip_dev::lds_barrier();
 
         int cur_buf = 0;
         for (int ch = ch_start; ch < ch_end; ++ch) {
@@ -1399,9 +1515,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
                     // blocks the software pipeline! (s_xq is L1/L2-hot and staged after WMMA!)
                     prefetch_wave_weights<BBYTES>(wbuf, w_ptrs, static_cast<size_t>(ch + 1) * static_cast<size_t>(BBYTES), lane);
                 }
-                eval_sb256_lds<QT, NT>(reinterpret_cast<const uint8_t*>(s_w[wave][l16]),
-                                       acc, s_xq[cur_buf], s_dx[cur_buf], s_xs32[cur_buf], s_xs16[cur_buf],
-                                       l16, hi);
+                eval_buf(cur_buf);
                 if (has_next) {
                     commit_wave_weights<BBYTES, W_STRIDE>(s_w[wave], wbuf, lane);
                     stage_xq(ch + 1, nxt_buf);
@@ -1412,9 +1526,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
                 if (has_next) {
                     prefetch_wave_weights<BBYTES>(wbuf, w_ptrs, static_cast<size_t>(ch + 1) * static_cast<size_t>(BBYTES), lane);
                 }
-                eval_sb256_lds<QT, NT>(reinterpret_cast<const uint8_t*>(s_w[wave][l16]),
-                                       acc, s_xq[0], s_dx[0], s_xs32[0], s_xs16[0],
-                                       l16, hi);
+                eval_buf(0);
                 if (has_next) {
                     if constexpr (NWAVES > 1) hip_dev::lds_barrier();
                     commit_wave_weights<BBYTES, W_STRIDE>(s_w[wave], wbuf, lane);
@@ -2490,12 +2602,38 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
         }
         if (n_splits > 1) {
             const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>(n_splits));
-            k_hip_wmma_q256<QT, 1, 4, true, false><<<grid, 128, 0, stream>>>(W, X, splitk_scratch, K, N, T, 0, n_splits);
+            if constexpr (LutTraits<QT>::kElems > 0) {
+                static const int lut_mask = []() {
+                    const char* e = std::getenv("GLIMMER_LDS_LUT_MASK");
+                    return (e && *e) ? std::atoi(e) : 31;  // bit 0:18, 1:21, 2:16, 3:17, 4:22
+                }();
+                constexpr int bit = (QT == 18) ? 1 : (QT == 21) ? 2 : (QT == 16) ? 4 : (QT == 17) ? 8 : 16;
+                if (lut_mask & bit) {
+                    k_hip_wmma_q256<QT, 1, 4, true, false, false, true><<<grid, 128, 0, stream>>>(W, X, splitk_scratch, K, N, T, 0, n_splits);
+                } else {
+                    k_hip_wmma_q256<QT, 1, 4, true, false, false, false><<<grid, 128, 0, stream>>>(W, X, splitk_scratch, K, N, T, 0, n_splits);
+                }
+            } else {
+                k_hip_wmma_q256<QT, 1, 4, true, false><<<grid, 128, 0, stream>>>(W, X, splitk_scratch, K, N, T, 0, n_splits);
+            }
             launch_splitk_reduce(splitk_scratch, Y, total, n_splits, stream);
             return true;
         }
         const dim3 grid(static_cast<unsigned>((N + 63) / 64));
-        k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
+        if constexpr (LutTraits<QT>::kElems > 0) {
+            static const int lut_mask = []() {
+                const char* e = std::getenv("GLIMMER_LDS_LUT_MASK");
+                return (e && *e) ? std::atoi(e) : 31;
+            }();
+            constexpr int bit = (QT == 18) ? 1 : (QT == 21) ? 2 : (QT == 16) ? 4 : (QT == 17) ? 8 : 16;
+            if (lut_mask & bit) {
+                k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul, false, true><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
+            } else {
+                k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul, false, false><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
+            }
+        } else {
+            k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
+        }
         return true;
     }
     // T = 33..64: single-pass NT=4, NWAVES=2 (reads every weight matrix ONCE instead of TWICE -> ~2x Wide-64!).
@@ -2692,18 +2830,37 @@ inline bool dispatch_int8_silu_q8_1(
     const auto* x = static_cast<const detail::Q81Block*>(X_q8_1);
     auto* yq = static_cast<detail::Q81Block*>(Y_q8_1_out);
     const dim3 grid(static_cast<unsigned>(N / 64));
+    static const int lut_mask = []() {
+        const char* e = std::getenv("GLIMMER_LDS_LUT_MASK");
+        return (e && *e) ? std::atoi(e) : 31;
+    }();
     switch (qtype) {
         case 10: detail::k_hip_wmma_q256<10, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
         case 11: detail::k_hip_wmma_q256<11, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
         case 12: detail::k_hip_wmma_q256<12, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
         case 13: detail::k_hip_wmma_q256<13, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
         case 14: detail::k_hip_wmma_q256<14, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
-        case 16: detail::k_hip_wmma_q256<16, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
-        case 17: detail::k_hip_wmma_q256<17, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
-        case 18: detail::k_hip_wmma_q256<18, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
+        case 16:
+            if (lut_mask & 4) detail::k_hip_wmma_q256<16, 1, 4, false, false, true, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            else              detail::k_hip_wmma_q256<16, 1, 4, false, false, true, false><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            break;
+        case 17:
+            if (lut_mask & 8) detail::k_hip_wmma_q256<17, 1, 4, false, false, true, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            else              detail::k_hip_wmma_q256<17, 1, 4, false, false, true, false><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            break;
+        case 18:
+            if (lut_mask & 1) detail::k_hip_wmma_q256<18, 1, 4, false, false, true, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            else              detail::k_hip_wmma_q256<18, 1, 4, false, false, true, false><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            break;
         case 19: detail::k_hip_wmma_q256<19, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
-        case 21: detail::k_hip_wmma_q256<21, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
-        case 22: detail::k_hip_wmma_q256<22, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
+        case 21:
+            if (lut_mask & 2) detail::k_hip_wmma_q256<21, 1, 4, false, false, true, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            else              detail::k_hip_wmma_q256<21, 1, 4, false, false, true, false><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            break;
+        case 22:
+            if (lut_mask & 16) detail::k_hip_wmma_q256<22, 1, 4, false, false, true, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            else               detail::k_hip_wmma_q256<22, 1, 4, false, false, true, false><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq);
+            break;
         case 23: detail::k_hip_wmma_q256<23, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
         case 29: detail::k_hip_wmma_q256<29, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;
         case 50: detail::k_hip_wmma_q256<50, 1, 4, false, false, true><<<grid, 128, 0, stream>>>(w, x, gate_f32, K, N, T, 0, 1, yq); break;

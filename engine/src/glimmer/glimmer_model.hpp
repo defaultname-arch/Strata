@@ -146,6 +146,7 @@ struct HostEmbedding {
 
 struct GlimmerLoadOptions {
     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
+    bool keep_selector_q4k = false; // keep Q4_K selector tables native on GPU (55.5 MiB vs 197.3 MiB BF16)
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
@@ -580,7 +581,8 @@ public:
 
     GpuMatrix load_selector_bf16(const GgufReader& gm, const std::string& name, int dev,
                                  int expected_in, int expected_out, bool to_pinned_host,
-                                 uint16_t** out_host_ptr = nullptr, size_t* out_host_bytes = nullptr) {
+                                 uint16_t** out_host_ptr = nullptr, size_t* out_host_bytes = nullptr,
+                                 bool keep_q4k_gpu = false) {
         size_t shard_idx = 0;
         const GgufTensorInfo* ti = gm.find_tensor(name, &shard_idx);
         if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
@@ -660,12 +662,24 @@ public:
         }
 
         GpuMatrix m;
-        m.qtype = 30;
         m.n_in = n_in;
         m.n_out = n_out;
-        m.bytes = min_sel_bytes;
         m.device = dev;
         m.owns_mem = true;
+
+        if (keep_q4k_gpu && qt == 12 && (n_in & 255) == 0) {
+            m.qtype = 12;
+            m.bytes = expected_raw_bytes;
+            m.d_ptr = gpu_alloc_upload(dev, raw.data(), expected_raw_bytes);
+            std::fprintf(stderr, "[glimmer] loaded GPU Q4_K %s directly (%.2f MiB vs %.2f MiB BF16)\n",
+                         name.c_str(),
+                         static_cast<double>(expected_raw_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(min_sel_bytes) / (1024.0 * 1024.0));
+            return m;
+        }
+
+        m.qtype = 30;
+        m.bytes = min_sel_bytes;
 
         if (qt == 30) {
             if (raw.size() < min_sel_bytes) {
@@ -824,7 +838,7 @@ public:
                 output_weight_draft.owns_mem = false;
             }
             load_draft(draft_gguf, chosen_draft_dev, opts.host_selector, max_pack_elems,
-                       opts.pack_q4k_sm70, opts.tiles70_sm70);
+                       opts.pack_q4k_sm70, opts.tiles70_sm70, opts.keep_selector_q4k);
         }
     }
 
@@ -863,7 +877,8 @@ public:
     }
 
     void load_draft(const std::string& path, int dev, bool host_selector = false,
-                    size_t max_pack_elems = 0, bool pack_q4k_on = true, bool tiles70_on = true) {
+                    size_t max_pack_elems = 0, bool pack_q4k_on = true, bool tiles70_on = true,
+                    bool keep_selector_q4k = false) {
         auto dm = GgufReader::open(path);
         const std::string arch = dm.get_str("general.architecture");
         if (arch != "dflash") {
@@ -906,10 +921,12 @@ public:
                                   true, max_pack_elems, pack_q4k_on, tiles70_on);
         df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev,
                                             df_cfg.selector_rank, cfg.vocab_size,
-                                            host_selector, &h_sel_pred, &h_sel_pred_bytes);
+                                            host_selector, &h_sel_pred, &h_sel_pred_bytes,
+                                            keep_selector_q4k);
         df_sel_succ    = load_selector_bf16(dm, "selector_successor.weight", dev,
                                             df_cfg.selector_rank, cfg.vocab_size,
-                                            host_selector, &h_sel_succ, &h_sel_succ_bytes);
+                                            host_selector, &h_sel_succ, &h_sel_succ_bytes,
+                                            keep_selector_q4k);
 
         const int dq_dim = df_cfg.n_head * df_cfg.head_dim;
         const int dkv_dim = df_cfg.n_kv * df_cfg.head_dim;
